@@ -1,6 +1,41 @@
+[graph]
+all-features = true
+# Linux only (release binaries are x86_64 musl, containers are Debian and Alpine):
+# skip other platforms' dependencies.
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-gnu",
+]
+
 [advisories]
 ignore = [
   # h2 0.3 is pulled in by static-web-server 2.x through hyper 0.14 and has no
   # patched release. Remove once static-web-server 3.0 (hyper 1) is adopted.
   { id = "RUSTSEC-2026-0258", reason = "no fixed h2 0.3 release; waiting on static-web-server 3.0" },
 ]
+
+[licenses]
+allow = [
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.8
+exceptions = [
+  # aws-lc-sys (rustls' crypto provider) bundles some MIT-0 files; MIT-0 is
+  # MIT without the attribution clause. Nothing else needs it.
+  { allow = ["MIT-0"], crate = "aws-lc-sys" },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -89,8 +89,9 @@ jobs:
       - name: Run flake checks
         run: nix flake check
 
-  advisories:
-    name: Security advisories
+  deny:
+    # Advisories are checked by advisories.yml, so this job only depends on the repository.
+    name: Dependency policy
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -109,5 +110,5 @@ jobs:
       - name: Install cargo-deny
         run: cargo install cargo-deny --version 0.20.2 --locked
 
-      - name: Check security advisories
-        run: cargo deny check advisories
+      - name: Check bans, licenses and sources
+        run: cargo deny check bans licenses sources

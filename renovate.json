@@ -11,6 +11,12 @@
     "enabled": true
   },
   "prConcurrentLimit": 5,
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "addLabels": [
+      "security"
+    ]
+  },
   "nix": {
     "enabled": true
   },
@@ -69,7 +75,7 @@
     {
       "customType": "regex",
       "managerFilePatterns": [
-        "/^\\.github\\/workflows\\/ci\\.yml$/"
+        "/^\\.github\\/workflows\\/(ci|advisories)\\.yml$/"
       ],
       "matchStrings": [
         "cargo install cargo-deny --version (?<currentValue>\\S+) --locked"
