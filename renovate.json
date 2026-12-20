@@ -129,7 +129,6 @@
       ],
       "automerge": true,
       "minimumReleaseAge": "3 days",
-      "prCreation": "not-pending",
       "internalChecksFilter": "strict"
     }
   ]
