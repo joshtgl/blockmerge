@@ -13,6 +13,12 @@ ignore = [
   # h2 0.3 is pulled in by static-web-server 2.x through hyper 0.14 and has no
   # patched release. Remove once static-web-server 3.0 (hyper 1) is adopted.
   { id = "RUSTSEC-2026-0258", reason = "no fixed h2 0.3 release; waiting on static-web-server 3.0" },
+  # chrono and chrono-tz are unmaintained (no fixed release exists). Even if
+  # blockmerge moved its own timestamps to jiff/time, both would stay in the
+  # graph via tokio-cron-scheduler 0.15 (chrono, chrono-tz, croner) and
+  # static-web-server 2.x. Remove once those dependencies drop chrono.
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; still required by tokio-cron-scheduler and static-web-server" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained; still required by tokio-cron-scheduler" },
 ]
 
 [licenses]
