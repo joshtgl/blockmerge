@@ -102,7 +102,8 @@
         "lockFileMaintenance"
       ],
       "branchTopic": "cargo-lock-maintenance",
-      "commitMessageTopic": "Cargo.lock"
+      "commitMessageTopic": "Cargo.lock",
+      "automerge": true
     },
     {
       "matchManagers": [
@@ -112,7 +113,8 @@
         "lockFileMaintenance"
       ],
       "branchTopic": "flake-lock-maintenance",
-      "commitMessageTopic": "flake.lock"
+      "commitMessageTopic": "flake.lock",
+      "automerge": true
     },
     {
       "matchManagers": [
