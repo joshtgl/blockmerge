@@ -1,4 +1,4 @@
-//! Retrieve configured sources and generate directional blocklists.
+//! Retrieve configured sources and collect their networks for each list.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -16,26 +16,27 @@ use tempfile::NamedTempFile;
 
 use crate::config::{Config, ResiliencePolicy};
 use crate::geoip::{GeoIpConfig, GeoIpEntries};
+use crate::lists::ListAccumulators;
 use crate::offline::sha256_hex;
-use crate::ranges::{DirectionalBlocklists, IpRangeAccumulator};
-use crate::source::{Direction, ListType};
+use crate::source::ListType;
 use crate::state::{CachedSource, HttpValidators, StateFile};
 
-/// Rendered blocklist contents, entry counts, and successfully retrieved sources.
-pub struct GeneratedBlocklistOutputs {
-    pub inbound_output: String,
-    pub outbound_output: String,
-    pub inbound_entries: usize,
-    pub outbound_entries: usize,
+/// Networks for every list and the source names retrieved successfully.
+pub struct RetrievedBlocklists {
+    pub lists: ListAccumulators,
     pub successful_sources: Vec<String>,
     pub source_outcomes: Vec<SourceRefreshOutcome>,
 }
 
-/// Merged directional blocklists and the source names retrieved successfully.
-pub struct RetrievedBlocklists {
-    pub blocklists: DirectionalBlocklists,
-    pub successful_sources: Vec<String>,
-    pub source_outcomes: Vec<SourceRefreshOutcome>,
+#[cfg(test)]
+impl RetrievedBlocklists {
+    fn ranges(&self) -> std::collections::HashMap<String, crate::ranges::IpRanges> {
+        self.lists
+            .clone()
+            .into_ranges()
+            .map(|(name, ranges)| (name.to_string(), ranges))
+            .collect()
+    }
 }
 
 /// How a source contributed to a refresh.
@@ -114,56 +115,13 @@ impl RefreshContext {
     }
 }
 
-#[derive(Default)]
-struct RangeAccumulators {
-    inbound_blocklist: IpRangeAccumulator,
-    outbound_blocklist: IpRangeAccumulator,
-    inbound_allowlist: IpRangeAccumulator,
-    outbound_allowlist: IpRangeAccumulator,
-}
-
-impl RangeAccumulators {
-    fn add(&mut self, list_type: ListType, direction: Direction, entry: ipnet::IpNet) {
-        match (list_type, direction) {
-            (ListType::Blocklist, Direction::Inbound) => self.inbound_blocklist.add(entry),
-            (ListType::Blocklist, Direction::Outbound) => self.outbound_blocklist.add(entry),
-            (ListType::Blocklist, Direction::Both) => {
-                self.inbound_blocklist.add(entry);
-                self.outbound_blocklist.add(entry);
-            }
-            (ListType::Allowlist, Direction::Inbound) => self.inbound_allowlist.add(entry),
-            (ListType::Allowlist, Direction::Outbound) => self.outbound_allowlist.add(entry),
-            (ListType::Allowlist, Direction::Both) => {
-                self.inbound_allowlist.add(entry);
-                self.outbound_allowlist.add(entry);
-            }
-        }
-    }
-
-    fn finalize(self) -> DirectionalBlocklists {
-        let inbound_allowlist = self.inbound_allowlist.finalize();
-        let outbound_allowlist = self.outbound_allowlist.finalize();
-        DirectionalBlocklists {
-            inbound: self
-                .inbound_blocklist
-                .finalize()
-                .subtract(&inbound_allowlist),
-            outbound: self
-                .outbound_blocklist
-                .finalize()
-                .subtract(&outbound_allowlist),
-        }
-    }
-}
-
 fn parse_source_body(
     source: &crate::source::SourceConfig,
     body: &str,
-    ranges: &mut RangeAccumulators,
+    ranges: &mut ListAccumulators,
 ) -> usize {
-    source.visit_entries(body, |entry| {
-        ranges.add(source.list_type, source.direction, entry)
-    })
+    let mut targets = ranges.select(source.list_type, source.lists.as_deref());
+    source.visit_entries(body, |entry| targets.add(entry))
 }
 
 fn response_header(headers: &HeaderMap, name: HeaderName, source_name: &str) -> Option<String> {
@@ -433,12 +391,11 @@ async fn fetch_cached_text_response(
 async fn fetch_source(
     client: &Client,
     source: &crate::source::SourceConfig,
-    ranges: &mut RangeAccumulators,
+    ranges: &mut ListAccumulators,
 ) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut targets = ranges.select(source.list_type, source.lists.as_deref());
     source
-        .fetch_and_visit(client, |entry| {
-            ranges.add(source.list_type, source.direction, entry)
-        })
+        .fetch_and_visit(client, |entry| targets.add(entry))
         .await
 }
 
@@ -458,11 +415,8 @@ pub async fn retrieve_blocklists(
     client: &Client,
     config: &Config,
 ) -> Result<RetrievedBlocklists, Box<dyn std::error::Error>> {
-    let mut ranges = RangeAccumulators::default();
+    let mut ranges = ListAccumulators::new(&config.output.lists);
     let mut total_entries = 0;
-    let mut inbound_entries = 0;
-    let mut outbound_entries = 0;
-    let mut allowlist_entries = 0;
     let mut successful_sources = Vec::new();
     let enabled_sources: Vec<_> = config.sources().filter(|source| source.enabled).collect();
 
@@ -476,23 +430,9 @@ pub async fn retrieve_blocklists(
         if source.rate_limited {
             println!("  Note: This source is rate limited. Please be respectful.");
         }
-        let fetched = source
-            .fetch_and_visit(client, |entry| {
-                total_entries += 1;
-                match (source.list_type, source.direction) {
-                    (ListType::Blocklist, Direction::Inbound) => inbound_entries += 1,
-                    (ListType::Blocklist, Direction::Outbound) => outbound_entries += 1,
-                    (ListType::Blocklist, Direction::Both) => {
-                        inbound_entries += 1;
-                        outbound_entries += 1;
-                    }
-                    (ListType::Allowlist, _) => allowlist_entries += 1,
-                }
-                ranges.add(source.list_type, source.direction, entry);
-            })
-            .await;
-        match fetched {
-            Ok(_) => {
+        match fetch_source(client, source, &mut ranges).await {
+            Ok(entries) => {
+                total_entries += entries;
                 successful_sources.push(source.name.clone());
             }
             Err(error) => eprintln!("  Error fetching {}: {}", source.name, error),
@@ -506,53 +446,19 @@ pub async fn retrieve_blocklists(
             .await
             .and_then(|body| geoip.parse_database(&body))
         {
-            Ok(GeoIpEntries {
-                inbound,
-                outbound,
-                selected_records,
-                ..
-            }) => {
-                println!(
-                    "  Selected {selected_records} GeoIP records ({} inbound and {} outbound entries)",
-                    inbound.len(),
-                    outbound.len()
-                );
-                total_entries += inbound.len() + outbound.len();
-                inbound_entries += inbound.len();
-                outbound_entries += outbound.len();
-                ranges.inbound_blocklist.append(inbound);
-                ranges.outbound_blocklist.append(outbound);
+            Ok(entries) => {
+                total_entries += entries.selected_records;
+                add_geoip_entries(entries, &mut ranges);
                 successful_sources.push(geoip.name.clone());
             }
             Err(error) => eprintln!("  Error fetching GeoIP source '{}': {error}", geoip.name),
         }
     }
 
-    println!("Simplifying and deduplicating entries...");
-    println!("Total entries processed: {}", total_entries);
-    println!("Inbound entries processed: {}", inbound_entries);
-    println!("Outbound entries processed: {}", outbound_entries);
-    println!("Allowlist entries processed: {}", allowlist_entries);
-    let blocklists = ranges.finalize();
-    println!(
-        "Inbound unique IPv4 networks: {}",
-        blocklists.inbound.ipv4_networks().count()
-    );
-    println!(
-        "Inbound unique IPv6 networks: {}",
-        blocklists.inbound.ipv6_networks().count()
-    );
-    println!(
-        "Outbound unique IPv4 networks: {}",
-        blocklists.outbound.ipv4_networks().count()
-    );
-    println!(
-        "Outbound unique IPv6 networks: {}",
-        blocklists.outbound.ipv6_networks().count()
-    );
+    println!("Total entries processed: {total_entries}");
 
     Ok(RetrievedBlocklists {
-        blocklists,
+        lists: ranges,
         successful_sources,
         source_outcomes: Vec::new(),
     })
@@ -567,7 +473,7 @@ pub async fn retrieve_blocklists_with_resilience(
     prune_inactive_sources(config, context);
     refresh_dns(config, context).await?;
 
-    let mut ranges = RangeAccumulators::default();
+    let mut ranges = ListAccumulators::new(&config.output.lists);
     let mut successful_sources = Vec::new();
     let mut source_outcomes = Vec::new();
 
@@ -677,15 +583,14 @@ pub async fn retrieve_blocklists_with_resilience(
         client,
         config.geoip.as_ref().filter(|geoip| geoip.enabled),
         context,
-        &mut ranges.inbound_blocklist,
-        &mut ranges.outbound_blocklist,
+        &mut ranges,
         &mut successful_sources,
         &mut source_outcomes,
     )
     .await;
 
     Ok(RetrievedBlocklists {
-        blocklists: ranges.finalize(),
+        lists: ranges,
         successful_sources,
         source_outcomes,
     })
@@ -712,12 +617,11 @@ async fn refresh_dns(
 fn add_local_source(
     source: &crate::source::SourceConfig,
     state: &StateFile,
-    ranges: &mut RangeAccumulators,
+    ranges: &mut ListAccumulators,
 ) -> bool {
+    let mut targets = ranges.select(source.list_type, source.lists.as_deref());
     let entry_count = if let Some(entries) = source.net_list.as_deref() {
-        source.visit_inline_entries(entries, |entry| {
-            ranges.add(source.list_type, source.direction, entry)
-        })
+        source.visit_inline_entries(entries, |entry| targets.add(entry))
     } else if let Some(names) = source.dns_list.as_deref() {
         let mut entry_count = 0;
         for address in names
@@ -725,7 +629,7 @@ fn add_local_source(
             .filter_map(|name| state.dns.get(name))
             .flat_map(|known| known.keys())
         {
-            ranges.add(source.list_type, source.direction, (*address).into());
+            targets.add((*address).into());
             entry_count += 1;
         }
         entry_count
@@ -736,7 +640,7 @@ fn add_local_source(
     true
 }
 
-/// Look up DNS names between full refreshes and rebuild the blocklists if their addresses changed.
+/// Look up DNS names between full refreshes and rebuild the lists if their addresses changed.
 ///
 /// Sources are taken from the cache as the last refresh left them. They are only downloaded again
 /// when caching is disabled or a cached body is damaged. Returns `None` when there is nothing to
@@ -766,7 +670,7 @@ fn rebuild_from_cache(
     config: &Config,
     context: &mut RefreshContext,
 ) -> Result<Option<RetrievedBlocklists>, Box<dyn std::error::Error>> {
-    let mut ranges = RangeAccumulators::default();
+    let mut ranges = ListAccumulators::new(&config.output.lists);
     let mut source_outcomes = Vec::new();
     for source in config.sources().filter(|source| source.enabled) {
         if add_local_source(source, &context.state, &mut ranges) {
@@ -791,16 +695,14 @@ fn rebuild_from_cache(
             return Ok(None);
         }
         if let Some(body) = read_persistent_cached_body(&geoip.name, context)? {
-            let entries = geoip.parse_database(&body)?;
-            ranges.inbound_blocklist.append(entries.inbound);
-            ranges.outbound_blocklist.append(entries.outbound);
+            add_geoip_entries(geoip.parse_database(&body)?, &mut ranges);
             source_outcomes.push(SourceRefreshOutcome::Cached {
                 name: geoip.name.clone(),
             });
         }
     }
     Ok(Some(RetrievedBlocklists {
-        blocklists: ranges.finalize(),
+        lists: ranges,
         successful_sources: Vec::new(),
         source_outcomes,
     }))
@@ -810,8 +712,7 @@ async fn add_geoip_with_resilience(
     client: &Client,
     geoip: Option<&GeoIpConfig>,
     context: &mut RefreshContext,
-    inbound: &mut IpRangeAccumulator,
-    outbound: &mut IpRangeAccumulator,
+    ranges: &mut ListAccumulators,
     successful_sources: &mut Vec<String>,
     outcomes: &mut Vec<SourceRefreshOutcome>,
 ) {
@@ -939,20 +840,17 @@ async fn add_geoip_with_resilience(
         }
     };
 
-    if let Some(GeoIpEntries {
-        inbound: geoip_inbound,
-        outbound: geoip_outbound,
-        selected_records,
-        ..
-    }) = entries
-    {
-        println!(
-            "  Selected {selected_records} GeoIP records ({} inbound and {} outbound entries)",
-            geoip_inbound.len(),
-            geoip_outbound.len()
-        );
-        inbound.append(geoip_inbound);
-        outbound.append(geoip_outbound);
+    if let Some(entries) = entries {
+        add_geoip_entries(entries, ranges);
+    }
+}
+
+fn add_geoip_entries(entries: GeoIpEntries, ranges: &mut ListAccumulators) {
+    println!("  Selected {} GeoIP records", entries.selected_records);
+    for (lists, networks) in entries.networks {
+        ranges
+            .select(ListType::Blocklist, lists.as_deref())
+            .append(networks);
     }
 }
 
@@ -1202,13 +1100,14 @@ mod tests {
     use crate::geoip::{
         CountryRule, CustomGeoIpConfig, CustomGeoIpFormat, GeoIpConfig, GeoIpService,
     };
+    use crate::lists::ListName;
     use crate::source::SourceConfig;
-    use crate::test_support::test_source;
+    use crate::test_support::{lists, output_config, test_source};
 
     fn inline_source(
         name: &str,
         list_type: ListType,
-        direction: Direction,
+        names: Option<Vec<ListName>>,
         entries: &[&str],
     ) -> SourceConfig {
         SourceConfig {
@@ -1224,7 +1123,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction,
+            lists: names,
         }
     }
 
@@ -1242,7 +1141,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         }
     }
 
@@ -1252,7 +1151,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: None,
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: ResilienceConfig::default(),
@@ -1276,7 +1175,7 @@ mod tests {
             }),
             country_rules: vec![CountryRule {
                 country_codes: vec!["US".to_string()],
-                direction: Direction::Inbound,
+                lists: lists(&["inbound"]),
             }],
         }
     }
@@ -1452,9 +1351,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            revalidated
-                .blocklists
-                .inbound
+            revalidated.ranges()["inbound"]
                 .ipv4_networks()
                 .collect::<Vec<_>>(),
             vec!["192.0.2.0/24".parse().unwrap()]
@@ -1531,9 +1428,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            retrieved
-                .blocklists
-                .inbound
+            retrieved.ranges()["inbound"]
                 .ipv4_networks()
                 .collect::<Vec<_>>(),
             vec!["198.51.100.0/24".parse().unwrap()]
@@ -1632,7 +1527,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: Some(geoip_config(url)),
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: ResilienceConfig::default(),
@@ -1649,9 +1544,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            retrieved
-                .blocklists
-                .inbound
+            retrieved.ranges()["inbound"]
                 .ipv4_networks()
                 .collect::<Vec<_>>(),
             vec!["192.0.2.0/24".parse().unwrap()]
@@ -1699,7 +1592,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: Some(geoip_config(url)),
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: ResilienceConfig::default(),
@@ -1765,12 +1658,12 @@ mod tests {
             allowlists: vec![inline_source(
                 "exception",
                 ListType::Allowlist,
-                Direction::Inbound,
+                lists(&["inbound"]),
                 &["192.0.2.0/25"],
             )],
             geoip: Some(geoip_config(format!("{}/country.zip", server.url()))),
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: ResilienceConfig::default(),
@@ -1789,15 +1682,14 @@ mod tests {
         let result = retrieve_blocklists_with_resilience(&Client::new(), &config, &mut context)
             .await
             .unwrap()
-            .blocklists;
+            .ranges();
 
         assert_eq!(
-            result.inbound.ipv4_networks().collect::<Vec<_>>(),
+            result["inbound"].ipv4_networks().collect::<Vec<_>>(),
             vec!["192.0.2.128/25".parse().unwrap()]
         );
         assert!(
-            result
-                .outbound
+            result["outbound"]
                 .ipv4_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
@@ -1812,7 +1704,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: Some(geoip_config("http://127.0.0.1/unreachable.zip".to_string())),
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: ResilienceConfig::default(),
@@ -1841,9 +1733,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            retrieved
-                .blocklists
-                .inbound
+            retrieved.ranges()["inbound"]
                 .ipv4_networks()
                 .collect::<Vec<_>>(),
             vec!["192.0.2.0/24".parse().unwrap()]
@@ -1890,9 +1780,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            retrieved
-                .blocklists
-                .inbound
+            retrieved.ranges()["inbound"]
                 .ipv4_networks()
                 .collect::<Vec<_>>(),
             vec!["192.0.2.0/24".parse().unwrap()]
@@ -1942,9 +1830,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            retrieved
-                .blocklists
-                .inbound
+            retrieved.ranges()["inbound"]
                 .ipv4_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
@@ -2080,7 +1966,7 @@ mod tests {
         let config = resilient_config(inline_source(
             "inline",
             ListType::Blocklist,
-            Direction::Inbound,
+            lists(&["inbound"]),
             &["192.0.2.0/24"],
         ));
 
@@ -2102,25 +1988,25 @@ mod tests {
                 inline_source(
                     "both",
                     ListType::Blocklist,
-                    Direction::Both,
+                    lists(&["inbound", "outbound"]),
                     &["192.0.2.0/24"],
                 ),
                 inline_source(
                     "outbound",
                     ListType::Blocklist,
-                    Direction::Outbound,
+                    lists(&["outbound"]),
                     &["198.51.100.0/24"],
                 ),
             ],
             allowlists: vec![inline_source(
                 "inbound-allow",
                 ListType::Allowlist,
-                Direction::Inbound,
+                lists(&["inbound"]),
                 &["192.0.2.0/25"],
             )],
             geoip: None,
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: Default::default(),
@@ -2129,14 +2015,14 @@ mod tests {
         let blocklists = retrieve_blocklists(&Client::new(), &config)
             .await
             .unwrap()
-            .blocklists;
+            .ranges();
 
         assert_eq!(
-            blocklists.inbound.ipv4_networks().collect::<Vec<_>>(),
+            blocklists["inbound"].ipv4_networks().collect::<Vec<_>>(),
             vec!["192.0.2.128/25".parse().unwrap()]
         );
         assert_eq!(
-            blocklists.outbound.ipv4_networks().collect::<Vec<_>>(),
+            blocklists["outbound"].ipv4_networks().collect::<Vec<_>>(),
             vec![
                 "192.0.2.0/24".parse().unwrap(),
                 "198.51.100.0/24".parse().unwrap(),
@@ -2149,7 +2035,7 @@ mod tests {
         let mut disabled = inline_source(
             "disabled",
             ListType::Blocklist,
-            Direction::Inbound,
+            lists(&["inbound"]),
             &["192.0.2.0/24"],
         );
         disabled.enabled = false;
@@ -2158,7 +2044,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: None,
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: Default::default(),
@@ -2167,11 +2053,10 @@ mod tests {
         let blocklists = retrieve_blocklists(&Client::new(), &config)
             .await
             .unwrap()
-            .blocklists;
+            .ranges();
 
         assert!(
-            blocklists
-                .inbound
+            blocklists["inbound"]
                 .ipv4_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
@@ -2202,7 +2087,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: None,
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: Default::default(),
@@ -2212,7 +2097,7 @@ mod tests {
         let result = retrieve_blocklists(&client, &config)
             .await
             .unwrap()
-            .blocklists;
+            .ranges();
 
         let expected_v4: Vec<Ipv4Net> =
             vec!["1.1.1.1/32".parse().unwrap(), "8.8.8.0/24".parse().unwrap()];
@@ -2221,23 +2106,21 @@ mod tests {
             "2001:4860:4860::8888/128".parse().unwrap(),
         ];
         assert_eq!(
-            result.inbound.ipv4_networks().collect::<Vec<_>>(),
+            result["inbound"].ipv4_networks().collect::<Vec<_>>(),
             expected_v4
         );
         assert_eq!(
-            result.inbound.ipv6_networks().collect::<Vec<_>>(),
+            result["inbound"].ipv6_networks().collect::<Vec<_>>(),
             expected_v6
         );
         assert!(
-            result
-                .outbound
+            result["outbound"]
                 .ipv4_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
         );
         assert!(
-            result
-                .outbound
+            result["outbound"]
                 .ipv6_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
@@ -2261,7 +2144,7 @@ mod tests {
             )],
             geoip: None,
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: Default::default(),
@@ -2271,15 +2154,14 @@ mod tests {
         let result = retrieve_blocklists(&client, &config)
             .await
             .unwrap()
-            .blocklists;
+            .ranges();
 
         assert_eq!(
-            result.inbound.ipv4_networks().collect::<Vec<_>>(),
+            result["inbound"].ipv4_networks().collect::<Vec<_>>(),
             vec!["8.8.8.0/24".parse().unwrap()]
         );
         assert!(
-            result
-                .inbound
+            result["inbound"]
                 .ipv6_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
@@ -2296,7 +2178,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: None,
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: Default::default(),
@@ -2306,32 +2188,28 @@ mod tests {
         let result = retrieve_blocklists(&client, &config)
             .await
             .unwrap()
-            .blocklists;
+            .ranges();
 
         assert!(
-            result
-                .inbound
+            result["inbound"]
                 .ipv4_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
         );
         assert!(
-            result
-                .inbound
+            result["inbound"]
                 .ipv6_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
         );
         assert!(
-            result
-                .outbound
+            result["outbound"]
                 .ipv4_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
         );
         assert!(
-            result
-                .outbound
+            result["outbound"]
                 .ipv6_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
@@ -2361,7 +2239,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: None,
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: Default::default(),
@@ -2371,33 +2249,25 @@ mod tests {
         let result = retrieve_blocklists(&client, &config).await.unwrap();
 
         assert_eq!(
-            result
-                .blocklists
-                .inbound
+            result.ranges()["inbound"]
                 .ipv4_networks()
                 .collect::<Vec<_>>(),
             vec!["9.9.9.0/24".parse().unwrap()]
         );
         assert!(
-            result
-                .blocklists
-                .inbound
+            result.ranges()["inbound"]
                 .ipv6_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
         );
         assert!(
-            result
-                .blocklists
-                .outbound
+            result.ranges()["outbound"]
                 .ipv4_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
         );
         assert!(
-            result
-                .blocklists
-                .outbound
+            result.ranges()["outbound"]
                 .ipv6_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
@@ -2429,7 +2299,7 @@ mod tests {
             )],
             geoip: None,
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: Default::default(),
@@ -2439,29 +2309,26 @@ mod tests {
         let result = retrieve_blocklists(&client, &config)
             .await
             .unwrap()
-            .blocklists;
+            .ranges();
 
         assert_eq!(
-            result.inbound.ipv4_networks().collect::<Vec<_>>(),
+            result["inbound"].ipv4_networks().collect::<Vec<_>>(),
             vec!["8.8.8.0/24".parse().unwrap()]
         );
         assert!(
-            result
-                .inbound
+            result["inbound"]
                 .ipv6_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
         );
         assert!(
-            result
-                .outbound
+            result["outbound"]
                 .ipv4_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
         );
         assert!(
-            result
-                .outbound
+            result["outbound"]
                 .ipv6_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
@@ -2487,13 +2354,13 @@ mod tests {
 
         let inbound_source = test_source(format!("{}/inbound.txt", server.url()));
         let mut outbound_source = test_source(format!("{}/outbound.txt", server.url()));
-        outbound_source.direction = Direction::Outbound;
+        outbound_source.lists = lists(&["outbound"]);
         let config = Config {
             blocklists: vec![inbound_source, outbound_source],
             allowlists: Vec::new(),
             geoip: None,
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: Default::default(),
@@ -2503,26 +2370,24 @@ mod tests {
         let result = retrieve_blocklists(&client, &config)
             .await
             .unwrap()
-            .blocklists;
+            .ranges();
 
         assert_eq!(
-            result.inbound.ipv4_networks().collect::<Vec<_>>(),
+            result["inbound"].ipv4_networks().collect::<Vec<_>>(),
             vec!["8.8.8.0/24".parse().unwrap()]
         );
         assert!(
-            result
-                .inbound
+            result["inbound"]
                 .ipv6_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
         );
         assert_eq!(
-            result.outbound.ipv4_networks().collect::<Vec<_>>(),
+            result["outbound"].ipv4_networks().collect::<Vec<_>>(),
             vec!["9.9.9.0/24".parse().unwrap()]
         );
         assert!(
-            result
-                .outbound
+            result["outbound"]
                 .ipv6_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
@@ -2542,13 +2407,13 @@ mod tests {
             .await;
 
         let mut both_source = test_source(format!("{}/both.txt", server.url()));
-        both_source.direction = Direction::Both;
+        both_source.lists = lists(&["inbound", "outbound"]);
         let config = Config {
             blocklists: vec![both_source],
             allowlists: Vec::new(),
             geoip: None,
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: Default::default(),
@@ -2558,26 +2423,24 @@ mod tests {
         let result = retrieve_blocklists(&client, &config)
             .await
             .unwrap()
-            .blocklists;
+            .ranges();
 
         assert_eq!(
-            result.inbound.ipv4_networks().collect::<Vec<_>>(),
+            result["inbound"].ipv4_networks().collect::<Vec<_>>(),
             vec!["4.4.4.0/24".parse().unwrap()]
         );
         assert!(
-            result
-                .inbound
+            result["inbound"]
                 .ipv6_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
         );
         assert_eq!(
-            result.outbound.ipv4_networks().collect::<Vec<_>>(),
+            result["outbound"].ipv4_networks().collect::<Vec<_>>(),
             vec!["4.4.4.0/24".parse().unwrap()]
         );
         assert!(
-            result
-                .outbound
+            result["outbound"]
                 .ipv6_networks()
                 .collect::<Vec<_>>()
                 .is_empty()
@@ -2610,7 +2473,7 @@ mod tests {
         let inbound_blocklist_source =
             test_source(format!("{}/inbound-blocklist.txt", server.url()));
         let mut outbound_source = test_source(format!("{}/outbound-blocklist.txt", server.url()));
-        outbound_source.direction = Direction::Outbound;
+        outbound_source.lists = lists(&["outbound"]);
         let mut allowlist_source = test_source(format!("{}/inbound-allowlist.txt", server.url()));
         allowlist_source.list_type = ListType::Allowlist;
         let config = Config {
@@ -2618,7 +2481,7 @@ mod tests {
             allowlists: vec![allowlist_source],
             geoip: None,
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: Default::default(),
@@ -2628,14 +2491,14 @@ mod tests {
         let result = retrieve_blocklists(&client, &config)
             .await
             .unwrap()
-            .blocklists;
+            .ranges();
 
         assert_eq!(
-            result.inbound.ipv4_networks().collect::<Vec<_>>(),
+            result["inbound"].ipv4_networks().collect::<Vec<_>>(),
             vec!["8.8.8.128/25".parse().unwrap()]
         );
         assert_eq!(
-            result.outbound.ipv4_networks().collect::<Vec<_>>(),
+            result["outbound"].ipv4_networks().collect::<Vec<_>>(),
             vec!["8.8.8.0/24".parse().unwrap()]
         );
         inbound_blocklist.assert_async().await;
@@ -2660,16 +2523,16 @@ mod tests {
             .await;
 
         let mut blocklist_source = test_source(format!("{}/blocklist.txt", server.url()));
-        blocklist_source.direction = Direction::Both;
+        blocklist_source.lists = lists(&["inbound", "outbound"]);
         let mut allowlist_source = test_source(format!("{}/allowlist.txt", server.url()));
         allowlist_source.list_type = ListType::Allowlist;
-        allowlist_source.direction = Direction::Both;
+        allowlist_source.lists = lists(&["inbound", "outbound"]);
         let config = Config {
             blocklists: vec![blocklist_source],
             allowlists: vec![allowlist_source],
             geoip: None,
             web: None,
-            output: Default::default(),
+            output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
             resilience: Default::default(),
@@ -2679,12 +2542,15 @@ mod tests {
         let result = retrieve_blocklists(&client, &config)
             .await
             .unwrap()
-            .blocklists;
+            .ranges();
 
         let expected: Vec<Ipv4Net> = vec!["4.4.4.128/25".parse().unwrap()];
-        assert_eq!(result.inbound.ipv4_networks().collect::<Vec<_>>(), expected);
         assert_eq!(
-            result.outbound.ipv4_networks().collect::<Vec<_>>(),
+            result["inbound"].ipv4_networks().collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            result["outbound"].ipv4_networks().collect::<Vec<_>>(),
             expected
         );
         blocklist.assert_async().await;
@@ -2694,7 +2560,7 @@ mod tests {
     /// A blocklist from `url` and an allowlist for a name that never resolves, so that only the
     /// addresses put in the state count.
     fn dns_config(url: String) -> Config {
-        let mut names = inline_source("names", ListType::Allowlist, Direction::Inbound, &[]);
+        let mut names = inline_source("names", ListType::Allowlist, lists(&["inbound"]), &[]);
         names.net_list = None;
         names.dns_list = Some(vec!["host.invalid".to_string()]);
         let mut config = resilient_config(remote_source("remote", url));
@@ -2709,7 +2575,7 @@ mod tests {
     }
 
     fn inbound(retrieved: &RetrievedBlocklists) -> Vec<Ipv4Net> {
-        retrieved.blocklists.inbound.ipv4_networks().collect()
+        retrieved.ranges()["inbound"].ipv4_networks().collect()
     }
 
     fn dns_context(directory: &tempfile::TempDir, enabled: bool) -> RefreshContext {
@@ -2762,6 +2628,70 @@ mod tests {
             "only a written output settles the change"
         );
         download.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_from_the_cache_equals_a_refresh_for_every_list() {
+        let mut server = Server::new_async().await;
+        server
+            .mock("GET", "/list")
+            .with_body("192.0.2.128/25\n198.51.100.0/24\n203.0.113.0/24\n")
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/geoip")
+            .with_body(geoip_zip())
+            .create_async()
+            .await;
+        let mut config = dns_config(format!("{}/list", server.url()));
+        config.output = output_config(&["a", "b", "c"]);
+        config.blocklists[0].lists = lists(&["a", "b"]);
+        // The DNS allowlist and the country rule are on every list, this allowlist only on one.
+        config.allowlists[0].lists = None;
+        let only_b = lists(&["b"]);
+        config.allowlists.push(inline_source(
+            "only-b",
+            ListType::Allowlist,
+            only_b,
+            &["198.51.100.0/24"],
+        ));
+        let mut geoip = geoip_config(format!("{}/geoip", server.url()));
+        geoip.country_rules[0].lists = None;
+        config.geoip = Some(geoip);
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut context = dns_context(&directory, true);
+        let client = Client::new();
+        let networks = |retrieved: &RetrievedBlocklists| {
+            let ranges = retrieved.ranges();
+            ["a", "b", "c"].map(|name| {
+                let networks = ranges[name].ipv4_networks().map(|net| net.to_string());
+                networks.collect::<Vec<_>>().join(" ")
+            })
+        };
+
+        allow(&mut context, "203.0.113.1");
+        let full = retrieve_blocklists_with_resilience(&client, &config, &mut context)
+            .await
+            .unwrap();
+        assert_eq!(networks(&full)[2], "192.0.2.0/24");
+
+        allow(&mut context, "192.0.2.0");
+        let rebuilt = retrieve_blocklists_after_dns_change(&client, &config, &mut context)
+            .await
+            .unwrap()
+            .unwrap();
+        let country = "192.0.2.1/32 192.0.2.2/31 192.0.2.4/30 192.0.2.8/29 192.0.2.16/28 192.0.2.32/27 192.0.2.64/26 192.0.2.128/25";
+        let expected = [
+            format!("{country} 198.51.100.0/24 203.0.113.0/24"),
+            format!("{country} 203.0.113.0/24"),
+            country.to_string(),
+        ];
+        assert_eq!(networks(&rebuilt), expected);
+        let refreshed = retrieve_blocklists_with_resilience(&client, &config, &mut context)
+            .await
+            .unwrap();
+        assert_eq!(networks(&refreshed), expected);
     }
 
     #[tokio::test]

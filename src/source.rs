@@ -7,10 +7,12 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::lists::ListName;
 use crate::ranges::IpRangeAccumulator;
 
 /// Configuration for a single list source.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceConfig {
     pub name: String,
     #[serde(default)]
@@ -36,8 +38,9 @@ pub struct SourceConfig {
     pub rate_limited: bool,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// The lists this source applies to. Allowlists without it apply to every list.
     #[serde(default)]
-    pub direction: Direction,
+    pub lists: Option<Vec<ListName>>,
 }
 
 pub(crate) fn default_comment_char() -> String {
@@ -46,16 +49,6 @@ pub(crate) fn default_comment_char() -> String {
 
 fn default_enabled() -> bool {
     true
-}
-
-/// Traffic direction to which a source applies.
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Direction {
-    #[default]
-    Inbound,
-    Outbound,
-    Both,
 }
 
 /// Whether a source adds blocked or allowed networks.
@@ -476,7 +469,7 @@ mod tests {
     use std::io::Write as _;
 
     use crate::output::format_blocklist_output;
-    use crate::test_support::{net, test_source};
+    use crate::test_support::{lists, net, test_source};
 
     fn source() -> SourceConfig {
         SourceConfig {
@@ -492,7 +485,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         }
     }
 
@@ -582,7 +575,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
 
         let result = config.extract_field_entry(&["192.168.1.1", "example"], config.extract_field);
@@ -604,7 +597,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
 
         let result = config.extract_ip(&["192.168.1.1"]).unwrap();
@@ -628,7 +621,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
 
         let result = config.extract_ip(&["not-an-ip"]);
@@ -650,7 +643,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
 
         let result = config.extract_prefix(&["192.168.1.1", "24"]).unwrap();
@@ -672,7 +665,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
 
         let result = config.extract_prefix(&["192.168.1.1", "abc"]);
@@ -694,7 +687,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
 
         let result = config.parse_line("192.168.1.1").unwrap();
@@ -716,7 +709,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
 
         let result = config.parse_line("192.168.1.1,24").unwrap();
@@ -738,7 +731,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         assert_eq!(config.parse(""), Vec::<IpNet>::new());
     }
@@ -758,7 +751,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         assert_eq!(config.parse("# comment"), Vec::<IpNet>::new());
     }
@@ -778,7 +771,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let result = config.parse("192.168.1.0/24 # inline comment\n10.0.0.1#compact");
         assert_eq!(result, vec![net("192.168.1.0/24"), net("10.0.0.1/32")]);
@@ -799,7 +792,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         assert_eq!(config.parse("   # indented comment"), Vec::<IpNet>::new());
     }
@@ -819,7 +812,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         assert_eq!(config.parse("! comment"), Vec::<IpNet>::new());
         // "#" is not a valid IP or CIDR, so it's not included
@@ -841,7 +834,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let result = config.parse("192.168.1.0/24");
         assert_eq!(result, vec![net("192.168.1.0/24")]);
@@ -862,7 +855,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let result = config.parse("192.168.1.1");
         assert_eq!(result, vec![net("192.168.1.1/32")]);
@@ -883,7 +876,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let result = config.parse("2001:db8::/32");
         assert_eq!(result, vec![net("2001:db8::/32")]);
@@ -904,7 +897,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let result = config.parse("2001:db8::1");
         assert_eq!(result, vec![net("2001:db8::1/128")]);
@@ -925,7 +918,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let input = "# comment\n\n192.168.1.0/24\n10.0.0.1\n";
         let result = config.parse(input);
@@ -949,7 +942,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let input = "not an ip\nalso not\n";
         let result = config.parse(input);
@@ -972,7 +965,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let result = config.parse("192.168.1.1,24");
         assert_eq!(result, vec![net("192.168.1.1/24")]);
@@ -993,7 +986,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let result = config.parse("192.168.1.1,abc\n10.0.0.1,32");
         assert_eq!(result, vec![net("10.0.0.1/32")]);
@@ -1014,7 +1007,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let result = config.parse("192.168.1.0/24,32");
         assert_eq!(result, vec![net("192.168.1.0/24")]);
@@ -1035,7 +1028,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let result = config.parse("192.168.1.1,example\nfoo,bar,baz\n10.0.0.1,example");
         assert_eq!(result, Vec::<IpNet>::new());
@@ -1056,7 +1049,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let input = "192.168.1.0/24\texample.com\tdescription\n";
         let result = config.parse(input);
@@ -1079,7 +1072,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let input = "# header\n192.168.1.0/24\n# another comment\n10.0.0.1\n";
         let result = config.parse(input);
@@ -1103,7 +1096,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let result = config.parse("224.0.0.0");
         assert_eq!(result, vec![net("224.0.0.0/32")]);
@@ -1124,7 +1117,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let result = config.parse("  \n   \n1.2.3.4\n  \n");
         assert_eq!(result, vec![net("1.2.3.4/32")]);
@@ -1145,7 +1138,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let result = config.parse("fe80::1");
         assert_eq!(result, vec![net("fe80::1/128")]);
@@ -1166,7 +1159,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let result = config.parse("  192.168.1.1  ");
         assert_eq!(result, vec![net("192.168.1.1/32")]);
@@ -1187,7 +1180,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Inbound,
+            lists: lists(&["inbound"]),
         };
         let result = config.parse("\n\n# comment\n\nnot-an-ip\nalso-not\n\n");
         // Each non-IP line falls back to first word, but parse() only accepts valid IPs/CIDRs
@@ -1198,7 +1191,7 @@ mod tests {
     fn test_parse_json_extracts_ipv4_prefixes() {
         let mut config = test_source("test".to_string());
         config.list_type = ListType::Allowlist;
-        config.direction = Direction::Outbound;
+        config.lists = lists(&["outbound"]);
         config.net_json = Some("prefixes/ipv4Prefix".to_string());
 
         let body = r#"{
@@ -1279,7 +1272,7 @@ mod tests {
             dns_list: None,
             rate_limited: false,
             enabled: true,
-            direction: Direction::Both,
+            lists: lists(&["inbound", "outbound"]),
         };
 
         let client = Client::new();

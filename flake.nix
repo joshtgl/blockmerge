@@ -1,5 +1,5 @@
 {
-  description = "Retrieve, merge, and generate inbound and outbound IP blocklists";
+  description = "Retrieve and merge IP blocklists into named lists";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 

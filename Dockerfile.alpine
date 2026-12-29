@@ -37,8 +37,7 @@ COPY --from=builder /build/target/x86_64-unknown-linux-musl/release/blockmerge /
 ENV BLOCKMERGE_CONFIG_FILE=/app/config/blockmerge.toml \
     BLOCKMERGE_STATE_FILE=/app/data/state.json \
     BLOCKMERGE_CACHE_DIR=/app/data/cache \
-    BLOCKMERGE_INBOUND_OUTPUT=/app/output/inbound.txt \
-    BLOCKMERGE_OUTBOUND_OUTPUT=/app/output/outbound.txt
+    BLOCKMERGE_OUTPUT_DIR=/app/output
 
 USER blockmerge
 

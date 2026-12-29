@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 
 use blockmerge::{
     config::{Config, load_config},
+    lists::ListAccumulators,
     offline::{DownloadManifestEntry, load_manifest, sha256_hex},
-    output::{directional_output_paths, format_blocklist_output},
+    output::write_lists,
     ranges::IpRangeAccumulator,
-    source::{Direction, ListType},
+    source::ListType,
 };
 use clap::Parser;
 
@@ -26,9 +27,9 @@ struct Args {
     #[arg(long, short = 'i')]
     input_dir: PathBuf,
 
-    /// Path where the merged blocklist output should be written
-    #[arg(long, short = 'o', default_value = "blocklist_output.txt")]
-    output: PathBuf,
+    /// Directory for the generated lists, instead of [output] directory
+    #[arg(long, short = 'o', env = "BLOCKMERGE_OUTPUT_DIR")]
+    output_dir: Option<PathBuf>,
 
     /// Process a single offline list file instead of every entry in manifest.json
     #[arg(long)]
@@ -44,13 +45,6 @@ struct OfflineInput {
     name: String,
     path: PathBuf,
     expected_sha256: Option<String>,
-}
-
-#[derive(Debug)]
-struct ParsedSourceEntries {
-    direction: Direction,
-    list_type: ListType,
-    entries: IpRangeAccumulator,
 }
 
 fn source_name_from_file(path: &Path) -> Option<String> {
@@ -116,57 +110,47 @@ fn manifest_input(input_dir: &Path, entry: DownloadManifestEntry) -> OfflineInpu
     }
 }
 
-fn read_source_entries(
+/// Add a source's networks to its lists and count them; `None` if it was skipped.
+fn add_source_entries(
     config: &Config,
     input: &OfflineInput,
     include_disabled: bool,
-) -> Result<Vec<ParsedSourceEntries>, Box<dyn std::error::Error>> {
+    ranges: &mut ListAccumulators,
+) -> Result<Option<usize>, Box<dyn std::error::Error>> {
     if let Some(source) = config.source_by_name(&input.name) {
         if !source.enabled && !include_disabled {
             println!("Skipping disabled source '{}'", input.name);
-            return Ok(Vec::new());
+            return Ok(None);
         }
         println!("Reading '{}' from {}...", input.name, input.path.display());
         let body = read_verified_body(input)?;
         let mut entries = IpRangeAccumulator::new();
         let entry_count = source.parse_into(&body, &mut entries);
         println!("  Found {entry_count} entries");
-        return Ok(vec![ParsedSourceEntries {
-            direction: source.direction,
-            list_type: source.list_type,
-            entries,
-        }]);
+        ranges
+            .select(source.list_type, source.lists.as_deref())
+            .append(entries);
+        return Ok(Some(entry_count));
     }
 
     if let Some(geoip) = config.geoip_by_name(&input.name) {
         if !geoip.enabled && !include_disabled {
             println!("Skipping disabled source '{}'", input.name);
-            return Ok(Vec::new());
+            return Ok(None);
         }
         println!("Reading '{}' from {}...", input.name, input.path.display());
         let entries = geoip.parse_database(&read_verified_bytes(input)?)?;
-        println!(
-            "  Selected {} GeoIP records ({} inbound and {} outbound entries)",
-            entries.selected_records,
-            entries.inbound.len(),
-            entries.outbound.len()
-        );
-        return Ok(vec![
-            ParsedSourceEntries {
-                direction: Direction::Inbound,
-                list_type: ListType::Blocklist,
-                entries: entries.inbound,
-            },
-            ParsedSourceEntries {
-                direction: Direction::Outbound,
-                list_type: ListType::Blocklist,
-                entries: entries.outbound,
-            },
-        ]);
+        println!("  Selected {} GeoIP records", entries.selected_records);
+        for (lists, networks) in entries.networks {
+            ranges
+                .select(ListType::Blocklist, lists.as_deref())
+                .append(networks);
+        }
+        return Ok(Some(entries.selected_records));
     }
 
     eprintln!("Skipping '{}': source is not present in config", input.name);
-    Ok(Vec::new())
+    Ok(None)
 }
 
 fn read_verified_bytes(input: &OfflineInput) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -208,75 +192,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect()
     };
 
-    let mut inbound_blocklist_entries = IpRangeAccumulator::new();
-    let mut outbound_blocklist_entries = IpRangeAccumulator::new();
-    let mut inbound_allowlist_entries = IpRangeAccumulator::new();
-    let mut outbound_allowlist_entries = IpRangeAccumulator::new();
+    let mut ranges = ListAccumulators::new(&config.output.lists);
     let mut processed_sources = 0;
     let mut parsed_entries = 0;
-
     for input in inputs {
-        for ParsedSourceEntries {
-            direction,
-            list_type,
-            entries,
-        } in read_source_entries(&config, &input, args.include_disabled)?
+        if let Some(entries) =
+            add_source_entries(&config, &input, args.include_disabled, &mut ranges)?
         {
-            parsed_entries += entries.len();
-            match (list_type, direction) {
-                (ListType::Blocklist, Direction::Inbound) => {
-                    inbound_blocklist_entries.append(entries)
-                }
-                (ListType::Blocklist, Direction::Outbound) => {
-                    outbound_blocklist_entries.append(entries)
-                }
-                (ListType::Blocklist, Direction::Both) => {
-                    inbound_blocklist_entries.append(entries.clone());
-                    outbound_blocklist_entries.append(entries);
-                }
-                (ListType::Allowlist, Direction::Inbound) => {
-                    inbound_allowlist_entries.append(entries)
-                }
-                (ListType::Allowlist, Direction::Outbound) => {
-                    outbound_allowlist_entries.append(entries)
-                }
-                (ListType::Allowlist, Direction::Both) => {
-                    inbound_allowlist_entries.append(entries.clone());
-                    outbound_allowlist_entries.append(entries);
-                }
-            }
             processed_sources += 1;
+            parsed_entries += entries;
         }
     }
+    println!("Processed {processed_sources} sources and {parsed_entries} parsed entries");
 
-    let inbound_allowlist = inbound_allowlist_entries.finalize();
-    let outbound_allowlist = outbound_allowlist_entries.finalize();
-    let inbound_blocklist = inbound_blocklist_entries
-        .finalize()
-        .subtract(&inbound_allowlist);
-    let outbound_blocklist = outbound_blocklist_entries
-        .finalize()
-        .subtract(&outbound_allowlist);
-    let (inbound_output, inbound_final_entries) = format_blocklist_output(&inbound_blocklist);
-    let (outbound_output, outbound_final_entries) = format_blocklist_output(&outbound_blocklist);
-    let (inbound_path, outbound_path) = directional_output_paths(&args.output);
-    fs::write(&inbound_path, inbound_output)?;
-    fs::write(&outbound_path, outbound_output)?;
-
-    println!(
-        "Processed {} sources and {} parsed entries",
-        processed_sources, parsed_entries
-    );
-    println!(
-        "Inbound output written to {} ({} total entries)",
-        inbound_path.display(),
-        inbound_final_entries
-    );
-    println!(
-        "Outbound output written to {} ({} total entries)",
-        outbound_path.display(),
-        outbound_final_entries
-    );
+    let directory = args.output_dir.unwrap_or(config.output.directory);
+    for list in write_lists(ranges, &directory, false)? {
+        println!(
+            "List '{}' written to {} ({} entries)",
+            list.name,
+            list.path.display(),
+            list.entries
+        );
+    }
 
     Ok(())
 }

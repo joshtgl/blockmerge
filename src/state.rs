@@ -1,14 +1,16 @@
 //! Persistent state for completed source updates.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use crate::lists::ListName;
+
 /// Current refresh-state format version.
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2;
 
 /// Metadata used to validate a cached raw source body.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,12 +48,15 @@ pub struct BlocklistStatus {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GenerationStatus {
     pub generated_at: String,
-    pub inbound_entries: usize,
-    pub outbound_entries: usize,
-    #[serde(default)]
-    pub inbound_changed_at: Option<String>,
-    #[serde(default)]
-    pub outbound_changed_at: Option<String>,
+    pub lists: BTreeMap<ListName, ListStatus>,
+}
+
+/// What the last generation left in a list's file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListStatus {
+    pub entries: usize,
+    /// When the file's content last changed.
+    pub changed_at: String,
 }
 
 /// State file tracking last update times for each source.
@@ -94,33 +99,6 @@ impl StateFile {
         status.consecutive_failures
     }
 
-    /// Record a completed generation, keeping previous change times for
-    /// outputs that were not rewritten.
-    pub fn record_generation(
-        &mut self,
-        generated_at: String,
-        inbound_entries: usize,
-        outbound_entries: usize,
-        inbound_updated: bool,
-        outbound_updated: bool,
-    ) {
-        let previous = self.last_generation.take().unwrap_or_default();
-        let changed_at = |updated: bool, previous: Option<String>| {
-            if updated {
-                Some(generated_at.clone())
-            } else {
-                previous
-            }
-        };
-        self.last_generation = Some(GenerationStatus {
-            inbound_changed_at: changed_at(inbound_updated, previous.inbound_changed_at),
-            outbound_changed_at: changed_at(outbound_updated, previous.outbound_changed_at),
-            generated_at,
-            inbound_entries,
-            outbound_entries,
-        });
-    }
-
     /// Return current metadata for a source.
     pub fn source(&self, name: &str) -> Option<&BlocklistStatus> {
         self.sources.get(name)
@@ -145,9 +123,17 @@ impl StateFile {
 pub fn load_state(path: impl AsRef<Path>) -> Result<StateFile, Box<dyn std::error::Error>> {
     let path = path.as_ref();
     if path.exists() {
-        let value: serde_json::Value = serde_json::from_str(&fs::read_to_string(path)?)?;
+        let mut value: serde_json::Value = serde_json::from_str(&fs::read_to_string(path)?)?;
         if value.get("version").is_none() {
             return Ok(StateFile::default());
+        }
+        // Version 1 differs only in the last generation, which the next refresh replaces. Its
+        // sources are needed to find their cached bodies.
+        if value.get("version") == Some(&1.into())
+            && let Some(state) = value.as_object_mut()
+        {
+            state.remove("last_generation");
+            state.insert("version".to_string(), STATE_VERSION.into());
         }
         let state: StateFile = serde_json::from_value(value)?;
         if state.version != STATE_VERSION {
@@ -322,8 +308,21 @@ mod tests {
     fn saves_and_loads_last_generation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.json");
-        let mut state = StateFile::default();
-        state.record_generation("2026-01-01T00:00:00Z".to_string(), 3, 4, true, true);
+        let generation = GenerationStatus {
+            generated_at: "2026-01-02T00:00:00Z".to_string(),
+            lists: [(
+                "hostile".to_string().try_into().unwrap(),
+                ListStatus {
+                    entries: 3,
+                    changed_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+            )]
+            .into(),
+        };
+        let mut state = StateFile {
+            last_generation: Some(generation),
+            ..StateFile::default()
+        };
         state.dns.insert(
             "vpn.example.com".to_string(),
             [("192.0.2.1".parse().unwrap(), chrono::Utc::now())].into(),
@@ -362,21 +361,31 @@ mod tests {
     }
 
     #[test]
-    fn keeps_change_time_for_unchanged_outputs() {
-        let mut state = StateFile::default();
-        state.record_generation("2026-01-01T00:00:00Z".to_string(), 3, 4, true, true);
-        state.record_generation("2026-01-02T00:00:00Z".to_string(), 5, 4, true, false);
+    fn version_one_keeps_its_sources_and_dns_addresses() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let text = r#"{
+            "version": 1,
+            "sources": {"alpha": {
+                "last_success_at": "2026-01-01T00:00:00Z",
+                "cached_source": {"cache_file": "alpha.body", "sha256": "abc"}
+            }},
+            "last_generation": {
+                "generated_at": "2026-01-01T00:00:00Z",
+                "inbound_entries": 3, "outbound_entries": 4
+            },
+            "dns": {"vpn.example.com": {"192.0.2.1": "2026-01-01T00:00:00Z"}}
+        }"#;
+        fs::write(&path, text).unwrap();
 
-        assert_eq!(
-            state.last_generation,
-            Some(GenerationStatus {
-                generated_at: "2026-01-02T00:00:00Z".to_string(),
-                inbound_entries: 5,
-                outbound_entries: 4,
-                inbound_changed_at: Some("2026-01-02T00:00:00Z".to_string()),
-                outbound_changed_at: Some("2026-01-01T00:00:00Z".to_string()),
-            })
-        );
+        let state = load_state(&path).unwrap();
+        let cached = state.sources["alpha"].cached_source.as_ref().unwrap();
+        assert_eq!(cached.cache_file, "alpha.body");
+        assert_eq!(state.dns["vpn.example.com"].len(), 1);
+        assert_eq!(state.last_generation, None);
+
+        fs::write(&path, text.replace("\"version\": 1", "\"version\": 3")).unwrap();
+        assert!(load_state(&path).is_err());
     }
 
     #[test]

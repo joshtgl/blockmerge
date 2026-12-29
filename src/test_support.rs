@@ -1,6 +1,36 @@
 use ipnet::IpNet;
 
-use crate::source::{Direction, ListType, SourceConfig, default_comment_char};
+use crate::config::{Config, OutputConfig};
+use crate::lists::ListName;
+use crate::source::{ListType, SourceConfig, default_comment_char};
+
+pub(crate) fn lists(names: &[&str]) -> Option<Vec<ListName>> {
+    let names = names.iter().map(|name| (*name).to_string().try_into());
+    Some(names.collect::<Result<_, _>>().unwrap())
+}
+
+pub(crate) fn output_config(names: &[&str]) -> OutputConfig {
+    OutputConfig {
+        lists: lists(names).unwrap(),
+        ..OutputConfig::default()
+    }
+}
+
+pub(crate) fn source_config(
+    blocklists: Vec<SourceConfig>,
+    allowlists: Vec<SourceConfig>,
+) -> Config {
+    Config {
+        blocklists,
+        allowlists,
+        geoip: None,
+        dns: Default::default(),
+        web: None,
+        output: output_config(&["inbound", "outbound"]),
+        schedule: None,
+        resilience: Default::default(),
+    }
+}
 
 pub(crate) fn test_source(url: String) -> SourceConfig {
     SourceConfig {
@@ -16,7 +46,7 @@ pub(crate) fn test_source(url: String) -> SourceConfig {
         dns_list: None,
         rate_limited: false,
         enabled: true,
-        direction: Direction::Inbound,
+        lists: lists(&["inbound"]),
     }
 }
 
@@ -34,7 +64,7 @@ pub(crate) fn inline_source(name: &str, list_type: ListType, net_list: Vec<&str>
         dns_list: None,
         rate_limited: false,
         enabled: true,
-        direction: Direction::Inbound,
+        lists: lists(&["inbound"]),
     }
 }
 

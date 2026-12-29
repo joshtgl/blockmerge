@@ -4,24 +4,51 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use reqwest::Client;
+use serde::Serialize;
 
 use crate::config::Config;
 use crate::generation::{
-    GeneratedBlocklistOutputs, RefreshContext, RetrievedBlocklists, retrieve_blocklists,
-    retrieve_blocklists_after_dns_change, retrieve_blocklists_with_resilience,
+    RefreshContext, RetrievedBlocklists, retrieve_blocklists_after_dns_change,
+    retrieve_blocklists_with_resilience,
 };
+use crate::lists::{ListAccumulators, ListName};
 use crate::ranges::IpRanges;
+use crate::state::{GenerationStatus, ListStatus, save_state};
 
 const TIMESTAMP_HEADER_PREFIX: &str = "# Blockmerge updated at ";
 const COMPARISON_BUFFER_SIZE: usize = 64 * 1024;
 
-/// Whether each directional output was replaced during a refresh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OutputWriteResult {
-    pub inbound_updated: bool,
-    pub outbound_updated: bool,
+/// Describes the generated lists for programs that fetch them.
+const INDEX_FILE: &str = "lists.json";
+const INDEX_VERSION: u32 = 1;
+
+/// A list's file after a refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenList {
+    pub name: ListName,
+    pub path: PathBuf,
+    pub entries: usize,
+    /// Whether this refresh replaced the file.
+    pub updated: bool,
+    /// When the content last changed. Unchanged files are left alone, so this is the file's time.
+    pub changed_at: String,
+}
+
+#[derive(Serialize)]
+struct Index<'a> {
+    version: u32,
+    generated_at: &'a str,
+    lists: Vec<IndexEntry<'a>>,
+}
+
+#[derive(Serialize)]
+struct IndexEntry<'a> {
+    name: &'a ListName,
+    file: String,
+    entries: usize,
+    changed_at: &'a str,
 }
 
 /// Format networks as one CIDR per line and return the entry count.
@@ -41,40 +68,7 @@ pub fn format_blocklist_output(blocklist: &IpRanges) -> (String, usize) {
     (output, final_entries)
 }
 
-fn render_outputs(retrieved: RetrievedBlocklists) -> GeneratedBlocklistOutputs {
-    let (inbound_output, inbound_entries) = format_blocklist_output(&retrieved.blocklists.inbound);
-    let (outbound_output, outbound_entries) =
-        format_blocklist_output(&retrieved.blocklists.outbound);
-    GeneratedBlocklistOutputs {
-        inbound_output,
-        outbound_output,
-        inbound_entries,
-        outbound_entries,
-        successful_sources: retrieved.successful_sources,
-        source_outcomes: retrieved.source_outcomes,
-    }
-}
-
-/// Generate rendered inbound and outbound blocklists.
-pub async fn generate_blocklist_outputs(
-    client: &Client,
-    config: &Config,
-) -> Result<GeneratedBlocklistOutputs, Box<dyn std::error::Error>> {
-    let retrieved = retrieve_blocklists(client, config).await?;
-    Ok(render_outputs(retrieved))
-}
-
-/// Generate rendered blocklists using fresh and eligible cached source bodies.
-pub async fn generate_blocklist_outputs_with_resilience(
-    client: &Client,
-    config: &Config,
-    context: &mut RefreshContext,
-) -> Result<GeneratedBlocklistOutputs, Box<dyn std::error::Error>> {
-    let retrieved = retrieve_blocklists_with_resilience(client, config, context).await?;
-    Ok(render_outputs(retrieved))
-}
-
-/// What caused a daemon to refresh its outputs.
+/// What caused a refresh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshTrigger {
     /// The configured schedule: retrieve every source.
@@ -83,178 +77,126 @@ pub enum RefreshTrigger {
     Dns,
 }
 
-/// Generate the outputs a daemon needs for `trigger`; `None` leaves the existing ones in place.
-pub async fn generate_triggered_outputs(
+async fn retrieve(
     client: &Client,
     config: &Config,
     context: &mut RefreshContext,
     trigger: RefreshTrigger,
-) -> Result<Option<GeneratedBlocklistOutputs>, Box<dyn std::error::Error>> {
+) -> Result<Option<RetrievedBlocklists>, Box<dyn std::error::Error>> {
     match trigger {
-        RefreshTrigger::Schedule => {
-            generate_blocklist_outputs_with_resilience(client, config, context)
-                .await
-                .map(Some)
+        RefreshTrigger::Schedule => retrieve_blocklists_with_resilience(client, config, context)
+            .await
+            .map(Some),
+        RefreshTrigger::Dns => retrieve_blocklists_after_dns_change(client, config, context).await,
+    }
+}
+
+/// Retrieve the sources as `trigger` requires, write every list into `directory`, and save the
+/// refresh state. Returns `None` when the existing files are still right.
+pub async fn refresh(
+    client: &Client,
+    config: &Config,
+    directory: &Path,
+    context: &mut RefreshContext,
+    state_file: &Path,
+    trigger: RefreshTrigger,
+) -> Result<Option<Vec<WrittenList>>, Box<dyn std::error::Error>> {
+    let retrieved = retrieve(client, config, context, trigger).await?;
+    // Keep the state in step with the source cache even if the lists cannot be written.
+    save_state(state_file, &context.state)?;
+    let Some(retrieved) = retrieved else {
+        return Ok(None);
+    };
+    let written = write_lists(retrieved.lists, directory, config.output.timestamp_header)?;
+    context.dns_pending = false;
+
+    for list in &written {
+        println!(
+            "List '{}': {} entries ({}) in {}",
+            list.name,
+            list.entries,
+            if list.updated { "updated" } else { "unchanged" },
+            list.path.display()
+        );
+    }
+    let previous = context.state.last_generation.take().unwrap_or_default();
+    for name in previous.lists.keys() {
+        if !config.output.lists.contains(name) {
+            println!(
+                "List '{name}' is no longer generated; if nothing reads it, delete {}",
+                directory.join(name.file_name()).display()
+            );
         }
-        RefreshTrigger::Dns => Ok(
-            retrieve_blocklists_after_dns_change(client, config, context)
-                .await?
-                .map(render_outputs),
-        ),
     }
+
+    let generated_at = Utc::now().to_rfc3339();
+    write_index(directory, &generated_at, &written)?;
+    context.state.last_generation = Some(GenerationStatus {
+        generated_at,
+        lists: written
+            .iter()
+            .map(|list| {
+                let status = ListStatus {
+                    entries: list.entries,
+                    changed_at: list.changed_at.clone(),
+                };
+                (list.name.clone(), status)
+            })
+            .collect(),
+    });
+    save_state(state_file, &context.state)?;
+    Ok(Some(written))
 }
 
-/// Derive inbound and outbound paths from a base output path.
-pub fn directional_output_paths(base: &Path) -> (PathBuf, PathBuf) {
-    let parent = base.parent().unwrap_or_else(|| Path::new(""));
-    let stem = base
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("blocklist_output");
-    let extension = base.extension().and_then(|extension| extension.to_str());
-    let inbound = match extension {
-        Some(extension) => parent.join(format!("{stem}_inbound.{extension}")),
-        None => parent.join(format!("{stem}_inbound")),
-    };
-    let outbound = match extension {
-        Some(extension) => parent.join(format!("{stem}_outbound.{extension}")),
-        None => parent.join(format!("{stem}_outbound")),
-    };
-    (inbound, outbound)
-}
-
-/// Return the fixed filenames used by the web server.
-pub fn web_asset_output_paths(root_dir: &Path) -> (PathBuf, PathBuf) {
-    (root_dir.join("inbound.txt"), root_dir.join("outbound.txt"))
-}
-
-/// Atomically replace both generated output files, cleaning temporary files after failures.
-pub fn write_generated_outputs_atomic(
-    inbound_path: &Path,
-    outbound_path: &Path,
-    outputs: &GeneratedBlocklistOutputs,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let inbound_temp = temp_output_path(inbound_path);
-    let outbound_temp = temp_output_path(outbound_path);
-    if let Err(error) = write_atomic_temp(&inbound_temp, &outputs.inbound_output) {
-        cleanup_temp_file(&inbound_temp);
-        return Err(error);
-    }
-    if let Err(error) = write_atomic_temp(&outbound_temp, &outputs.outbound_output) {
-        cleanup_temp_file(&inbound_temp);
-        cleanup_temp_file(&outbound_temp);
-        return Err(error);
-    }
-    if let Err(error) = fs::rename(&inbound_temp, inbound_path) {
-        cleanup_temp_file(&inbound_temp);
-        cleanup_temp_file(&outbound_temp);
-        return Err(error.into());
-    }
-    if let Err(error) = fs::rename(&outbound_temp, outbound_path) {
-        cleanup_temp_file(&outbound_temp);
-        return Err(error.into());
-    }
-    Ok(())
-}
-
-/// Write only outputs whose blocklist payload or configured metadata differs.
+/// Write each list whose content or header setting differs from its file.
 ///
-/// A Blockmerge timestamp header is deliberately ignored during comparison, so
-/// an unchanged list retains its previous update timestamp and modification
-/// time.
-pub fn write_generated_outputs_if_changed(
-    inbound_path: &Path,
-    outbound_path: &Path,
-    outputs: &GeneratedBlocklistOutputs,
+/// A timestamp header is deliberately ignored during comparison, so an unchanged list keeps its
+/// timestamp and modification time. Lists are rendered one at a time to bound memory use.
+pub fn write_lists(
+    lists: ListAccumulators,
+    directory: &Path,
     timestamp_header: bool,
-) -> Result<OutputWriteResult, Box<dyn std::error::Error>> {
+) -> Result<Vec<WrittenList>, Box<dyn std::error::Error>> {
     let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-    let inbound_updated = write_output_if_changed(
-        inbound_path,
-        &outputs.inbound_output,
-        timestamp_header,
-        &timestamp,
-    )?;
-    let outbound_updated = write_output_if_changed(
-        outbound_path,
-        &outputs.outbound_output,
-        timestamp_header,
-        &timestamp,
-    )?;
-    Ok(OutputWriteResult {
-        inbound_updated,
-        outbound_updated,
-    })
+    let mut written = Vec::new();
+    for (name, ranges) in lists.into_ranges() {
+        let path = directory.join(name.file_name());
+        let (payload, entries) = format_blocklist_output(&ranges);
+        drop(ranges);
+        let updated = write_output_if_changed(&path, &payload, timestamp_header, &timestamp)
+            .map_err(|error| format!("write list '{name}' to {}: {error}", path.display()))?;
+        let changed_at = DateTime::<Utc>::from(fs::metadata(&path)?.modified()?).to_rfc3339();
+        written.push(WrittenList {
+            name,
+            path,
+            entries,
+            updated,
+            changed_at,
+        });
+    }
+    Ok(written)
 }
 
-/// Generate and atomically write both directional blocklists.
-pub async fn generate_and_write_blocklists(
-    client: &Client,
-    config: &Config,
-    inbound_path: &Path,
-    outbound_path: &Path,
-) -> Result<GeneratedBlocklistOutputs, Box<dyn std::error::Error>> {
-    let outputs = generate_blocklist_outputs(client, config).await?;
-    write_generated_outputs_if_changed(
-        inbound_path,
-        outbound_path,
-        &outputs,
-        config.output.timestamp_header,
-    )?;
-    Ok(outputs)
-}
-
-/// Generate and write blocklists using fresh and eligible cached source bodies.
-pub async fn generate_and_write_blocklists_with_resilience(
-    client: &Client,
-    config: &Config,
-    inbound_path: &Path,
-    outbound_path: &Path,
-    context: &mut RefreshContext,
-) -> Result<GeneratedBlocklistOutputs, Box<dyn std::error::Error>> {
-    let outputs = generate_blocklist_outputs_with_resilience(client, config, context).await?;
-    write_generated_outputs_if_changed(
-        inbound_path,
-        outbound_path,
-        &outputs,
-        config.output.timestamp_header,
-    )?;
-    Ok(outputs)
-}
-
-/// Refresh the directional assets served by the web binary.
-pub async fn refresh_web_assets(
-    client: &Client,
-    config: &Config,
-    root_dir: &Path,
-) -> Result<GeneratedBlocklistOutputs, Box<dyn std::error::Error>> {
-    let (inbound_path, outbound_path) = web_asset_output_paths(root_dir);
-    generate_and_write_blocklists(client, config, &inbound_path, &outbound_path).await
-}
-
-/// Refresh web assets using fresh and eligible cached source bodies.
-pub async fn refresh_web_assets_with_resilience(
-    client: &Client,
-    config: &Config,
-    root_dir: &Path,
-    context: &mut RefreshContext,
-) -> Result<GeneratedBlocklistOutputs, Box<dyn std::error::Error>> {
-    let (inbound_path, outbound_path) = web_asset_output_paths(root_dir);
-    generate_and_write_blocklists_with_resilience(
-        client,
-        config,
-        &inbound_path,
-        &outbound_path,
-        context,
-    )
-    .await
-}
-
-fn write_atomic_temp(path: &Path, content: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    fs::write(path, content)?;
-    Ok(())
+fn write_index(
+    directory: &Path,
+    generated_at: &str,
+    written: &[WrittenList],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let index = Index {
+        version: INDEX_VERSION,
+        generated_at,
+        lists: written
+            .iter()
+            .map(|list| IndexEntry {
+                name: &list.name,
+                file: list.name.file_name(),
+                entries: list.entries,
+                changed_at: &list.changed_at,
+            })
+            .collect(),
+    };
+    let content = serde_json::to_string_pretty(&index)? + "\n";
+    write_new_output(&directory.join(INDEX_FILE), &content, false, "").map(|_| ())
 }
 
 fn write_output_if_changed(
@@ -438,431 +380,216 @@ fn cleanup_temp_file(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ScheduleConfig, WebConfig};
-    use crate::generation::GeneratedBlocklistOutputs;
-    use crate::source::{Direction, ListType, SourceConfig};
-    use static_web_server::settings::file as sws_file;
-    use tempfile::tempdir;
+    use crate::source::ListType;
+    use crate::test_support::{inline_source, lists, net, output_config, source_config};
 
-    fn inline_source(name: &str, direction: Direction, entries: &[&str]) -> SourceConfig {
-        SourceConfig {
-            name: name.to_string(),
-            url: None,
-            list_type: ListType::Blocklist,
-            comment_char: "#".to_string(),
-            field_separator: None,
-            extract_field: None,
-            prefix_field: None,
-            net_json: None,
-            net_list: Some(entries.iter().map(ToString::to_string).collect()),
-            dns_list: None,
-            rate_limited: false,
-            enabled: true,
-            direction,
+    /// Write one list with these networks and report whether its file was replaced.
+    fn write_one(directory: &Path, networks: &[&str], timestamp_header: bool) -> bool {
+        let names = lists(&["hostile"]).unwrap();
+        let mut accumulators = ListAccumulators::new(&names);
+        let mut targets = accumulators.select(ListType::Blocklist, None);
+        for network in networks {
+            targets.add(net(network));
         }
+        let written = write_lists(accumulators, directory, timestamp_header).unwrap();
+        assert_eq!(written[0].entries, networks.len());
+        written[0].updated
     }
 
     #[test]
-    fn derives_directional_paths() {
-        let (inbound, outbound) = directional_output_paths(Path::new("/tmp/blocklist.txt"));
-
-        assert_eq!(inbound, PathBuf::from("/tmp/blocklist_inbound.txt"));
-        assert_eq!(outbound, PathBuf::from("/tmp/blocklist_outbound.txt"));
-        assert_eq!(
-            web_asset_output_paths(Path::new("/tmp/assets")),
-            (
-                PathBuf::from("/tmp/assets/inbound.txt"),
-                PathBuf::from("/tmp/assets/outbound.txt")
-            )
-        );
-    }
-
-    #[test]
-    fn atomically_writes_both_outputs() {
+    fn unchanged_lists_keep_their_file_and_header() {
         let directory = tempfile::tempdir().unwrap();
-        let inbound = directory.path().join("inbound.txt");
-        let outbound = directory.path().join("outbound.txt");
-        let outputs = GeneratedBlocklistOutputs {
-            inbound_output: "192.0.2.0/24\n".to_string(),
-            outbound_output: "2001:db8::/32\n".to_string(),
-            inbound_entries: 1,
-            outbound_entries: 1,
-            successful_sources: Vec::new(),
-            source_outcomes: Vec::new(),
-        };
+        let path = directory.path().join("hostile.txt");
+        assert!(write_one(
+            directory.path(),
+            &["192.0.2.0/24", "2001:db8::/32"],
+            true
+        ));
+        let original = fs::read_to_string(&path).unwrap();
+        let (header, payload) = original.split_once('\n').unwrap();
+        let timestamp = header.strip_prefix(TIMESTAMP_HEADER_PREFIX).unwrap();
+        assert!(DateTime::parse_from_rfc3339(timestamp).is_ok());
+        assert_eq!(payload, "192.0.2.0/24\n2001:db8::/32\n");
 
-        write_generated_outputs_atomic(&inbound, &outbound, &outputs).unwrap();
-
-        assert_eq!(fs::read_to_string(inbound).unwrap(), outputs.inbound_output);
-        assert_eq!(
-            fs::read_to_string(outbound).unwrap(),
-            outputs.outbound_output
-        );
-    }
-
-    #[tokio::test]
-    async fn generates_and_writes_directional_inline_sources() {
-        let config = Config {
-            blocklists: vec![
-                inline_source("inbound", Direction::Inbound, &["192.0.2.0/24"]),
-                inline_source("outbound", Direction::Outbound, &["198.51.100.0/24"]),
-            ],
-            allowlists: Vec::new(),
-            geoip: None,
-            web: None,
-            output: Default::default(),
-            schedule: None,
-            dns: Default::default(),
-            resilience: Default::default(),
-        };
-        let directory = tempfile::tempdir().unwrap();
-        let inbound = directory.path().join("inbound.txt");
-        let outbound = directory.path().join("outbound.txt");
-
-        let outputs = generate_and_write_blocklists(&Client::new(), &config, &inbound, &outbound)
-            .await
-            .unwrap();
-
-        assert_eq!(outputs.inbound_entries, 1);
-        assert_eq!(outputs.outbound_entries, 1);
-        let inbound_contents = fs::read_to_string(inbound).unwrap();
-        assert!(inbound_contents.starts_with(TIMESTAMP_HEADER_PREFIX));
-        assert!(inbound_contents.ends_with("192.0.2.0/24\n"));
-        assert!(
-            fs::read_to_string(outbound)
-                .unwrap()
-                .ends_with("198.51.100.0/24\n")
-        );
-    }
-
-    #[test]
-    fn timestamped_outputs_are_not_rewritten_when_payloads_match() {
-        let directory = tempfile::tempdir().unwrap();
-        let inbound = directory.path().join("inbound.txt");
-        let outbound = directory.path().join("outbound.txt");
-        let outputs = GeneratedBlocklistOutputs {
-            inbound_output: "192.0.2.0/24\n".to_string(),
-            outbound_output: "2001:db8::/32\n".to_string(),
-            inbound_entries: 1,
-            outbound_entries: 1,
-            successful_sources: Vec::new(),
-            source_outcomes: Vec::new(),
-        };
-
-        assert_eq!(
-            write_generated_outputs_if_changed(&inbound, &outbound, &outputs, true).unwrap(),
-            OutputWriteResult {
-                inbound_updated: true,
-                outbound_updated: true,
-            }
-        );
-        let original_inbound = fs::read_to_string(&inbound).unwrap();
-        assert!(original_inbound.starts_with(TIMESTAMP_HEADER_PREFIX));
-        let timestamp = original_inbound
-            .trim_end()
-            .strip_prefix(TIMESTAMP_HEADER_PREFIX)
+        // An old modification time shows whether the file is replaced, and is reported.
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        File::options()
+            .write(true)
+            .open(&path)
             .unwrap()
-            .split('\n')
-            .next()
+            .set_modified(old)
             .unwrap();
-        assert!(chrono::DateTime::parse_from_rfc3339(timestamp).is_ok());
+        assert!(!write_one(
+            directory.path(),
+            &["192.0.2.0/24", "2001:db8::/32"],
+            true
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old);
 
-        assert_eq!(
-            write_generated_outputs_if_changed(&inbound, &outbound, &outputs, true).unwrap(),
-            OutputWriteResult {
-                inbound_updated: false,
-                outbound_updated: false,
-            }
-        );
-        assert_eq!(fs::read_to_string(&inbound).unwrap(), original_inbound);
-
-        let changed_outputs = GeneratedBlocklistOutputs {
-            outbound_output: "2001:db8:1::/48\n".to_string(),
-            ..outputs
-        };
-        assert_eq!(
-            write_generated_outputs_if_changed(&inbound, &outbound, &changed_outputs, true)
-                .unwrap(),
-            OutputWriteResult {
-                inbound_updated: false,
-                outbound_updated: true,
-            }
-        );
+        assert!(write_one(directory.path(), &["192.0.2.0/24"], true));
+        assert_ne!(fs::metadata(&path).unwrap().modified().unwrap(), old);
     }
 
     #[test]
     fn compares_payloads_across_multiple_streaming_chunks() {
         let directory = tempfile::tempdir().unwrap();
-        let inbound = directory.path().join("inbound.txt");
-        let outbound = directory.path().join("outbound.txt");
-        let inbound_payload = format!("{}\n", "1".repeat(COMPARISON_BUFFER_SIZE * 2));
-        let outputs = GeneratedBlocklistOutputs {
-            inbound_output: inbound_payload.clone(),
-            outbound_output: "2001:db8::/32\n".to_string(),
-            inbound_entries: 1,
-            outbound_entries: 1,
-            successful_sources: Vec::new(),
-            source_outcomes: Vec::new(),
-        };
-
-        write_generated_outputs_if_changed(&inbound, &outbound, &outputs, true).unwrap();
-        assert_eq!(
-            write_generated_outputs_if_changed(&inbound, &outbound, &outputs, true).unwrap(),
-            OutputWriteResult {
-                inbound_updated: false,
-                outbound_updated: false,
-            }
-        );
-
-        let mut changed_payload = inbound_payload;
-        changed_payload.replace_range(COMPARISON_BUFFER_SIZE..COMPARISON_BUFFER_SIZE + 1, "2");
-        let changed_outputs = GeneratedBlocklistOutputs {
-            inbound_output: changed_payload,
-            ..outputs
-        };
-        assert_eq!(
-            write_generated_outputs_if_changed(&inbound, &outbound, &changed_outputs, true)
-                .unwrap(),
-            OutputWriteResult {
-                inbound_updated: true,
-                outbound_updated: false,
-            }
-        );
+        let path = directory.path().join("list.txt");
+        let payload = format!("{}\n", "1".repeat(COMPARISON_BUFFER_SIZE * 2));
+        let write = |payload: &str| write_output_if_changed(&path, payload, true, "now").unwrap();
+        assert!(write(&payload));
+        assert!(!write(&payload));
+        let mut changed = payload;
+        changed.replace_range(COMPARISON_BUFFER_SIZE..COMPARISON_BUFFER_SIZE + 1, "2");
+        assert!(write(&changed));
     }
 
     #[test]
     fn rewrites_an_unterminated_timestamp_header() {
         let directory = tempfile::tempdir().unwrap();
-        let inbound = directory.path().join("inbound.txt");
-        let outbound = directory.path().join("outbound.txt");
-        fs::write(&inbound, format!("{TIMESTAMP_HEADER_PREFIX}unterminated")).unwrap();
-        let outputs = GeneratedBlocklistOutputs {
-            inbound_output: "192.0.2.0/24\n".to_string(),
-            outbound_output: "2001:db8::/32\n".to_string(),
-            inbound_entries: 1,
-            outbound_entries: 1,
-            successful_sources: Vec::new(),
-            source_outcomes: Vec::new(),
-        };
-
-        let result =
-            write_generated_outputs_if_changed(&inbound, &outbound, &outputs, true).unwrap();
-        assert!(result.inbound_updated);
+        let path = directory.path().join("hostile.txt");
+        fs::write(&path, format!("{TIMESTAMP_HEADER_PREFIX}unterminated")).unwrap();
+        assert!(write_one(directory.path(), &["192.0.2.0/24"], true));
         assert!(
-            fs::read_to_string(inbound)
+            fs::read_to_string(path)
                 .unwrap()
-                .ends_with(&outputs.inbound_output)
+                .ends_with("\n192.0.2.0/24\n")
         );
     }
 
     #[test]
     fn disabling_timestamp_headers_rewrites_existing_outputs_without_them() {
         let directory = tempfile::tempdir().unwrap();
-        let inbound = directory.path().join("inbound.txt");
-        let outbound = directory.path().join("outbound.txt");
-        let outputs = GeneratedBlocklistOutputs {
-            inbound_output: "192.0.2.0/24\n".to_string(),
-            outbound_output: "2001:db8::/32\n".to_string(),
-            inbound_entries: 1,
-            outbound_entries: 1,
-            successful_sources: Vec::new(),
-            source_outcomes: Vec::new(),
-        };
-
-        write_generated_outputs_if_changed(&inbound, &outbound, &outputs, true).unwrap();
+        assert!(write_one(directory.path(), &["192.0.2.0/24"], true));
+        assert!(write_one(directory.path(), &["192.0.2.0/24"], false));
         assert_eq!(
-            write_generated_outputs_if_changed(&inbound, &outbound, &outputs, false).unwrap(),
-            OutputWriteResult {
-                inbound_updated: true,
-                outbound_updated: true,
-            }
+            fs::read_to_string(directory.path().join("hostile.txt")).unwrap(),
+            "192.0.2.0/24\n"
         );
-        assert_eq!(fs::read_to_string(inbound).unwrap(), outputs.inbound_output);
-        assert_eq!(
-            fs::read_to_string(outbound).unwrap(),
-            outputs.outbound_output
-        );
+        assert!(!write_one(directory.path(), &["192.0.2.0/24"], false));
     }
 
     #[test]
-    fn test_directional_output_paths_include_direction_suffixes() {
-        let (inbound, outbound) = directional_output_paths(Path::new("/tmp/blocklist_output.txt"));
-
-        assert_eq!(inbound, PathBuf::from("/tmp/blocklist_output_inbound.txt"));
-        assert_eq!(
-            outbound,
-            PathBuf::from("/tmp/blocklist_output_outbound.txt")
-        );
-    }
-
-    #[test]
-    fn test_web_asset_output_paths_are_stable() {
-        let (inbound, outbound) = web_asset_output_paths(Path::new("/tmp/web-assets"));
-
-        assert_eq!(inbound, PathBuf::from("/tmp/web-assets/inbound.txt"));
-        assert_eq!(outbound, PathBuf::from("/tmp/web-assets/outbound.txt"));
+    fn a_failed_write_names_the_list_and_leaves_no_temporary_file() {
+        let directory = tempfile::tempdir().unwrap();
+        // A directory in the file's place cannot be replaced.
+        fs::create_dir(directory.path().join("hostile.txt")).unwrap();
+        let names = lists(&["hostile"]).unwrap();
+        let error = write_lists(ListAccumulators::new(&names), directory.path(), true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("write list 'hostile'"), "{error}");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
-    async fn test_generate_and_write_blocklists_writes_directional_outputs() {
-        let config = Config {
-            blocklists: vec![
-                crate::test_support::inline_source(
-                    "inbound",
-                    ListType::Blocklist,
-                    vec!["8.8.8.0/24"],
-                ),
-                {
-                    let mut source = crate::test_support::inline_source(
-                        "outbound",
-                        ListType::Blocklist,
-                        vec!["9.9.9.0/24"],
-                    );
-                    source.direction = Direction::Outbound;
-                    source
-                },
-            ],
-            allowlists: vec![crate::test_support::inline_source(
-                "private-ranges",
-                ListType::Allowlist,
-                vec!["10.0.0.0/8"],
-            )],
-            geoip: None,
-            web: None,
-            output: Default::default(),
-            schedule: None,
-            dns: Default::default(),
-            resilience: Default::default(),
-        };
+    async fn refresh_writes_every_list_its_index_and_the_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("output");
+        let state_file = directory.path().join("state.json");
+        let names = ["scanners", "hostile", "empty"];
+        let mut scanners = inline_source("scan", ListType::Blocklist, vec!["192.0.2.0/24"]);
+        scanners.lists = lists(&["scanners"]);
+        let mut hostile = inline_source(
+            "both",
+            ListType::Blocklist,
+            vec!["198.51.100.0/24", "2001:db8::/32"],
+        );
+        hostile.lists = lists(&["scanners", "hostile"]);
+        let mut empty = inline_source("off", ListType::Blocklist, vec!["203.0.113.0/24"]);
+        empty.lists = lists(&["empty"]);
+        empty.enabled = false;
+        let mut config = source_config(vec![scanners, hostile, empty], Vec::new());
+        config.output = output_config(&names);
+        let mut context = RefreshContext::new(
+            config.resilience_policy().unwrap(),
+            Default::default(),
+            directory.path().join("cache"),
+        );
         let client = Client::new();
-        let temp_dir = tempdir().unwrap();
-        let inbound_path = temp_dir.path().join("inbound.txt");
-        let outbound_path = temp_dir.path().join("outbound.txt");
+        let read = |name: &str| fs::read_to_string(output.join(name)).unwrap();
+        let index = || serde_json::from_str::<serde_json::Value>(&read("lists.json")).unwrap();
 
-        let outputs =
-            generate_and_write_blocklists(&client, &config, &inbound_path, &outbound_path)
-                .await
-                .unwrap();
-
-        assert_eq!(outputs.inbound_entries, 1);
-        assert_eq!(outputs.outbound_entries, 1);
+        let written = refresh(
+            &client,
+            &config,
+            &output,
+            &mut context,
+            &state_file,
+            RefreshTrigger::Schedule,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(written.iter().all(|list| list.updated));
         assert!(
-            fs::read_to_string(inbound_path)
-                .unwrap()
-                .ends_with("8.8.8.0/24\n")
+            read("scanners.txt").ends_with("Z\n192.0.2.0/24\n198.51.100.0/24\n2001:db8::/32\n")
         );
-        assert!(
-            fs::read_to_string(outbound_path)
-                .unwrap()
-                .ends_with("9.9.9.0/24\n")
-        );
-    }
+        assert!(read("hostile.txt").ends_with("Z\n198.51.100.0/24\n2001:db8::/32\n"));
+        assert_eq!(read("empty.txt").lines().count(), 1);
 
-    #[test]
-    fn test_write_generated_outputs_atomic_keeps_existing_files_when_second_write_fails() {
-        let temp_dir = tempdir().unwrap();
-        let inbound_path = temp_dir.path().join("inbound.txt");
-        fs::write(&inbound_path, "existing inbound\n").unwrap();
-        let outbound_parent = temp_dir.path().join("not-a-directory");
-        fs::write(&outbound_parent, "file").unwrap();
-        let outbound_path = outbound_parent.join("outbound.txt");
-
-        let outputs = GeneratedBlocklistOutputs {
-            inbound_output: "new inbound\n".to_string(),
-            outbound_output: "new outbound\n".to_string(),
-            inbound_entries: 1,
-            outbound_entries: 1,
-            successful_sources: Vec::new(),
-            source_outcomes: Vec::new(),
-        };
-
-        let err =
-            write_generated_outputs_atomic(&inbound_path, &outbound_path, &outputs).unwrap_err();
-
-        assert!(!err.to_string().is_empty());
+        let first = index();
+        assert_eq!(first["version"], 1);
+        let entries: Vec<_> = first["lists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|list| {
+                let changed_at = list["changed_at"].as_str().unwrap();
+                assert!(DateTime::parse_from_rfc3339(changed_at).is_ok());
+                (
+                    list["name"].as_str().unwrap(),
+                    list["file"].as_str().unwrap(),
+                    list["entries"].as_u64().unwrap(),
+                )
+            })
+            .collect();
         assert_eq!(
-            fs::read_to_string(inbound_path).unwrap(),
-            "existing inbound\n"
+            entries,
+            [
+                ("scanners", "scanners.txt", 3),
+                ("hostile", "hostile.txt", 2),
+                ("empty", "empty.txt", 0)
+            ]
         );
-        assert!(!temp_dir.path().join(".inbound.txt.tmp").exists());
-    }
+        let state = crate::state::load_state(&state_file).unwrap();
+        let generation = state.last_generation.unwrap();
+        assert_eq!(generation.generated_at, first["generated_at"]);
+        assert_eq!(generation.lists.len(), 3);
 
-    #[tokio::test]
-    async fn test_refresh_web_assets_smoke_test_with_inline_sources() {
-        let config = Config {
-            blocklists: vec![
-                crate::test_support::inline_source("inbound", ListType::Blocklist, vec!["8.8.8.8"]),
-                {
-                    let mut source = crate::test_support::inline_source(
-                        "outbound",
-                        ListType::Blocklist,
-                        vec!["2001:4860::8888"],
-                    );
-                    source.direction = Direction::Outbound;
-                    source
-                },
-            ],
-            allowlists: Vec::new(),
-            geoip: None,
-            web: Some(WebConfig {
-                general: Some(sws_file::General {
-                    host: Some("127.0.0.1".to_string()),
-                    port: Some(8080),
-                    root: Some(PathBuf::from("web-assets")),
-                    log_level: None,
-                    log_with_ansi: None,
-                    cache_control_headers: None,
-                    compression_static: None,
-                    page404: None,
-                    page50x: None,
-                    security_headers: None,
-                    cors_allow_origins: None,
-                    cors_allow_headers: None,
-                    cors_expose_headers: None,
-                    index_files: None,
-                    directory_listing: Some(false),
-                    directory_listing_order: None,
-                    directory_listing_format: None,
-                    fd: None,
-                    threads_multiplier: None,
-                    max_blocking_threads: None,
-                    grace_period: None,
-                    log_remote_address: None,
-                    log_x_real_ip: None,
-                    log_forwarded_for: None,
-                    trusted_proxies: None,
-                    redirect_trailing_slash: None,
-                    ignore_hidden_files: None,
-                    disable_symlinks: None,
-                    use_relative_root: None,
-                    health: None,
-                    accept_markdown: None,
-                    text_charset: None,
-                    maintenance_mode: None,
-                    maintenance_mode_status: None,
-                    maintenance_mode_file: None,
-                }),
-                advanced: None,
-            }),
-            output: Default::default(),
-            schedule: Some(ScheduleConfig {
-                interval: Some("15m".to_string()),
-                cron: None,
-                run_on_startup: true,
-            }),
-            dns: Default::default(),
-            resilience: Default::default(),
-        };
-        let client = Client::new();
-        let temp_dir = tempdir().unwrap();
+        // The next refresh changes nothing and no longer generates one of the lists.
+        config.output.lists.pop();
+        let written = refresh(
+            &client,
+            &config,
+            &output,
+            &mut context,
+            &state_file,
+            RefreshTrigger::Schedule,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(written.iter().all(|list| !list.updated));
+        let second = index();
+        assert_ne!(second["generated_at"], first["generated_at"]);
+        assert_eq!(second["lists"][0], first["lists"][0]);
+        assert_eq!(second["lists"].as_array().unwrap().len(), 2);
+        assert!(output.join("empty.txt").exists(), "files are not deleted");
 
-        let outputs = refresh_web_assets(&client, &config, temp_dir.path())
-            .await
-            .unwrap();
-
-        assert_eq!(outputs.inbound_entries, 1);
-        assert_eq!(outputs.outbound_entries, 1);
-        assert!(temp_dir.path().join("inbound.txt").exists());
-        assert!(temp_dir.path().join("outbound.txt").exists());
+        // Without DNS names that changed there is nothing to rebuild.
+        let trigger = RefreshTrigger::Dns;
+        let rebuilt = refresh(
+            &client,
+            &config,
+            &output,
+            &mut context,
+            &state_file,
+            trigger,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rebuilt, None);
+        assert_eq!(index(), second);
     }
 }

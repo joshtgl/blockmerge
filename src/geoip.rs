@@ -1,6 +1,6 @@
 //! IPLocate IP-to-country CSV retrieval and filtering.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::time::Duration;
 
@@ -9,8 +9,8 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use zip::ZipArchive;
 
+use crate::lists::ListName;
 use crate::ranges::IpRangeAccumulator;
-use crate::source::Direction;
 
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const IPLOCATE_DOWNLOAD_URL: &str =
@@ -74,12 +74,13 @@ struct GeoIpDownloadSpec {
     api_key_query_parameter: Option<String>,
 }
 
-/// Country codes to add to a directional blocklist.
+/// Country codes to add to the named lists, or to every list when none are named.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CountryRule {
     pub country_codes: Vec<String>,
     #[serde(default)]
-    pub direction: Direction,
+    pub lists: Option<Vec<ListName>>,
 }
 
 /// Parsed policy used to schedule GeoIP retrieval.
@@ -88,11 +89,11 @@ pub struct GeoIpPolicy {
     pub refresh_interval: Duration,
 }
 
-/// Directional networks selected from a GeoIP database.
+/// Networks selected from a GeoIP database.
 #[derive(Debug, Default)]
 pub struct GeoIpEntries {
-    pub inbound: IpRangeAccumulator,
-    pub outbound: IpRangeAccumulator,
+    /// Networks by the lists they belong to; `None` stands for every list.
+    pub networks: BTreeMap<Option<Vec<ListName>>, IpRangeAccumulator>,
     /// CSV records retained because their country code matches a configured rule.
     pub selected_records: usize,
     /// CSV records excluded because their country code has no configured rule.
@@ -264,7 +265,7 @@ impl GeoIpConfig {
     }
 
     pub fn parse_database(&self, body: &[u8]) -> Result<GeoIpEntries, Box<dyn std::error::Error>> {
-        let directions = self.country_directions();
+        let countries = self.country_lists();
         let mut matched = HashSet::new();
         let spec = self.download_spec()?;
         let csv_body = match spec.format {
@@ -296,7 +297,7 @@ impl GeoIpConfig {
             let country = record
                 .get(country_index)
                 .ok_or("GeoIP CSV row is missing country code")?;
-            let Some(direction) = directions.get(country) else {
+            let Some(lists) = countries.get(country) else {
                 entries.excluded_records += 1;
                 continue;
             };
@@ -306,17 +307,16 @@ impl GeoIpConfig {
                 .parse::<IpNet>()?;
             matched.insert(country.to_string());
             entries.selected_records += 1;
-            match direction {
-                Direction::Inbound => entries.inbound.add(network),
-                Direction::Outbound => entries.outbound.add(network),
-                Direction::Both => {
-                    entries.inbound.add(network);
-                    entries.outbound.add(network);
-                }
+            if let Some(networks) = entries.networks.get_mut(lists) {
+                networks.add(network);
+            } else {
+                let mut networks = IpRangeAccumulator::new();
+                networks.add(network);
+                entries.networks.insert(lists.clone(), networks);
             }
         }
 
-        let missing: Vec<_> = directions
+        let missing: Vec<_> = countries
             .keys()
             .filter(|country| !matched.contains(*country))
             .cloned()
@@ -331,17 +331,18 @@ impl GeoIpConfig {
         Ok(entries)
     }
 
-    fn country_directions(&self) -> HashMap<String, Direction> {
-        let mut directions = HashMap::new();
+    /// The lists of each configured country. One that several rules name is on all their lists.
+    fn country_lists(&self) -> HashMap<String, Option<Vec<ListName>>> {
+        let mut countries: HashMap<String, Option<Vec<ListName>>> = HashMap::new();
         for rule in &self.country_rules {
             for country in &rule.country_codes {
-                directions
+                countries
                     .entry(country.clone())
-                    .and_modify(|existing| *existing = merge_directions(*existing, rule.direction))
-                    .or_insert(rule.direction);
+                    .and_modify(|lists| *lists = union(lists.take(), rule.lists.clone()))
+                    .or_insert_with(|| union(rule.lists.clone(), Some(Vec::new())));
             }
         }
-        directions
+        countries
     }
 }
 
@@ -364,8 +365,13 @@ fn is_country_code(code: &str) -> bool {
     code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_uppercase())
 }
 
-fn merge_directions(left: Direction, right: Direction) -> Direction {
-    if left == right { left } else { Direction::Both }
+/// Combine selections, sorted so that equal ones compare equal. `None` is every list.
+fn union(left: Option<Vec<ListName>>, right: Option<Vec<ListName>>) -> Option<Vec<ListName>> {
+    let mut lists = left?;
+    lists.extend(right?);
+    lists.sort();
+    lists.dedup();
+    Some(lists)
 }
 
 #[cfg(test)]
@@ -373,6 +379,7 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+    use crate::test_support::lists;
 
     fn config() -> GeoIpConfig {
         GeoIpConfig {
@@ -391,7 +398,7 @@ mod tests {
             }),
             country_rules: vec![CountryRule {
                 country_codes: vec!["US".to_string()],
-                direction: Direction::Both,
+                lists: lists(&["inbound", "outbound"]),
             }],
         }
     }
@@ -413,10 +420,60 @@ mod tests {
         let entries = config().parse_database(&zip_csv(
             "network,country,country_code,continent_code\n192.0.2.0/24,Example,US,NA\n2001:db8::/32,Example,US,NA\n198.51.100.0/24,Else,CA,NA\n",
         )).unwrap();
-        assert_eq!(entries.inbound.len(), 2);
-        assert_eq!(entries.outbound.len(), 2);
+        let selection = lists(&["inbound", "outbound"]);
+        assert_eq!(entries.networks.len(), 1);
+        assert_eq!(entries.networks[&selection].len(), 2);
         assert_eq!(entries.selected_records, 2);
         assert_eq!(entries.excluded_records, 1);
+    }
+
+    #[test]
+    fn a_country_is_on_the_lists_of_every_rule_that_names_it() {
+        let mut config = config();
+        let rule = |country: &str, lists| CountryRule {
+            country_codes: vec![country.to_string()],
+            lists,
+        };
+        config.country_rules = vec![
+            rule("AA", lists(&["b"])),
+            rule("AA", lists(&["a", "b"])),
+            rule("BB", lists(&["a"])),
+            rule("BB", None),
+            rule("CC", lists(&["b", "a"])),
+            rule("DD", None),
+        ];
+        let entries = config
+            .parse_database(&zip_csv(
+                "network,country_code\n192.0.2.0/26,AA\n192.0.2.64/26,BB\n192.0.2.128/26,CC\n192.0.2.192/26,DD\n",
+            ))
+            .unwrap();
+        let networks: Vec<_> = entries
+            .networks
+            .into_iter()
+            .map(|(lists, networks)| {
+                let networks = networks.finalize();
+                (lists, networks.ipv4_networks().collect::<Vec<_>>())
+            })
+            .collect();
+        assert_eq!(
+            networks,
+            [
+                (
+                    None,
+                    vec![
+                        "192.0.2.64/26".parse().unwrap(),
+                        "192.0.2.192/26".parse().unwrap()
+                    ]
+                ),
+                (
+                    lists(&["a", "b"]),
+                    vec![
+                        "192.0.2.0/26".parse().unwrap(),
+                        "192.0.2.128/26".parse().unwrap()
+                    ]
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -452,8 +509,8 @@ mod tests {
             .unwrap();
         assert_eq!(entries.selected_records, 1);
         assert_eq!(
-            entries
-                .inbound
+            entries.networks[&lists(&["inbound", "outbound"])]
+                .clone()
                 .finalize()
                 .ipv4_networks()
                 .collect::<Vec<_>>(),

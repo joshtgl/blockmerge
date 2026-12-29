@@ -30,12 +30,6 @@ pub struct IpRanges {
     ipv6: Vec<Ipv6Interval>,
 }
 
-/// Final blocklists for each traffic direction.
-pub struct DirectionalBlocklists {
-    pub inbound: IpRanges,
-    pub outbound: IpRanges,
-}
-
 impl IpRangeAccumulator {
     pub fn new() -> Self {
         Self::default()

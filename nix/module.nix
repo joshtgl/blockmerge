@@ -45,7 +45,7 @@ in
     outputDir = lib.mkOption {
       type = lib.types.path;
       default = "/var/lib/blockmerge/output";
-      description = "Directory receiving `inbound.txt` and `outbound.txt`. Readable by the `blockmerge` group.";
+      description = "Directory receiving `<name>.txt` for every list in `[output] lists`, and `lists.json`. Readable by the `blockmerge` group.";
     };
   };
 
@@ -73,8 +73,7 @@ in
         BLOCKMERGE_CONFIG_FILE = toString configFile;
         BLOCKMERGE_STATE_FILE = "/var/lib/blockmerge/state.json";
         BLOCKMERGE_CACHE_DIR = "/var/cache/blockmerge";
-        BLOCKMERGE_INBOUND_OUTPUT = "${cfg.outputDir}/inbound.txt";
-        BLOCKMERGE_OUTBOUND_OUTPUT = "${cfg.outputDir}/outbound.txt";
+        BLOCKMERGE_OUTPUT_DIR = cfg.outputDir;
       };
 
       serviceConfig = {

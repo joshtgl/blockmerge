@@ -5,12 +5,9 @@ use std::sync::Arc;
 use blockmerge::{
     config::{Config, WebConfig, load_config},
     generation::RefreshContext,
-    output::{
-        RefreshTrigger, generate_triggered_outputs, web_asset_output_paths,
-        write_generated_outputs_if_changed,
-    },
+    output::{RefreshTrigger, refresh},
     schedule::{register_schedule, validate_web_runtime_config},
-    state::{load_state, save_state},
+    state::load_state,
     storage::resolve_storage_paths,
 };
 use clap::Parser;
@@ -45,6 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Loading configuration from {}...", args.config);
     let config = load_config(&args.config)?;
     validate_web_runtime_config(&config)?;
+    config.log_country_rules();
 
     let schedule = config.schedule_config()?.clone();
     let storage = resolve_storage_paths(args.state_file, args.cache_dir)?;
@@ -141,39 +139,10 @@ async fn run_refresh(
     state_file: &Path,
     trigger: RefreshTrigger,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut refresh_context = refresh_context.lock().await;
-    let Some(outputs) =
-        generate_triggered_outputs(client, config, &mut refresh_context, trigger).await?
-    else {
-        // Remember when each address was last seen.
-        return save_state(state_file, &refresh_context.state);
-    };
-    save_state(state_file, &refresh_context.state)?;
-    let (inbound_path, outbound_path) = web_asset_output_paths(root_dir);
-    let written = write_generated_outputs_if_changed(
-        &inbound_path,
-        &outbound_path,
-        &outputs,
-        config.output.timestamp_header,
-    )?;
-    refresh_context.dns_pending = false;
-    println!(
-        "Refreshed web assets in {} (inbound: {} {}, outbound: {} {})",
-        root_dir.display(),
-        outputs.inbound_entries,
-        if written.inbound_updated {
-            "updated"
-        } else {
-            "unchanged"
-        },
-        outputs.outbound_entries,
-        if written.outbound_updated {
-            "updated"
-        } else {
-            "unchanged"
-        }
-    );
-    Ok(())
+    let mut context = refresh_context.lock().await;
+    refresh(client, config, root_dir, &mut context, state_file, trigger)
+        .await
+        .map(|_| ())
 }
 
 fn build_server_settings(web: Option<&WebConfig>) -> Result<Settings, Box<dyn std::error::Error>> {

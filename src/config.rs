@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -9,6 +10,7 @@ use static_web_server::settings::file as sws_file;
 
 use crate::dns::DnsConfig;
 use crate::geoip::GeoIpConfig;
+use crate::lists::{ListName, describe};
 use crate::source::SourceConfig;
 
 /// Top-level configuration containing all list sources.
@@ -37,7 +39,13 @@ pub type WebConfig = sws_file::Settings;
 
 /// Settings controlling generated blocklist files.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutputConfig {
+    /// Every list to generate, each written to `<directory>/<name>.txt`.
+    #[serde(default)]
+    pub lists: Vec<ListName>,
+    #[serde(default = "default_output_directory")]
+    pub directory: PathBuf,
     /// Prefix generated files with a Blockmerge timestamp comment.
     #[serde(default = "default_timestamp_header")]
     pub timestamp_header: bool,
@@ -46,9 +54,15 @@ pub struct OutputConfig {
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
+            lists: Vec::new(),
+            directory: default_output_directory(),
             timestamp_header: default_timestamp_header(),
         }
     }
+}
+
+fn default_output_directory() -> PathBuf {
+    PathBuf::from("output")
 }
 
 fn default_timestamp_header() -> bool {
@@ -160,6 +174,79 @@ impl Config {
             .any(|source| source.enabled && source.dns_list.is_some())
     }
 
+    /// Log where country rules apply, because those without `lists` also cover lists added later.
+    pub fn log_country_rules(&self) {
+        for rule in self.geoip.iter().flat_map(|geoip| &geoip.country_rules) {
+            println!(
+                "Country rule {}: {}",
+                rule.country_codes.join(", "),
+                describe(rule.lists.as_deref())
+            );
+        }
+    }
+
+    fn validate_lists(&self) -> Result<(), String> {
+        let declared = &self.output.lists;
+        if declared.is_empty() {
+            return Err(format!(
+                "[output] lists must name at least one list to generate; {UPGRADING}"
+            ));
+        }
+        reject_repeated("[output]", declared)?;
+        let mut unused: HashSet<_> = declared.iter().collect();
+
+        for source in &self.blocklists {
+            if source.lists.is_none() {
+                return Err(format!(
+                    "blocklist '{}' must set lists to the lists it belongs on",
+                    source.name
+                ));
+            }
+        }
+        let sources = self
+            .sources()
+            .map(|source| (format!("source '{}'", source.name), &source.lists));
+        let rules = self
+            .geoip
+            .iter()
+            .flat_map(|geoip| &geoip.country_rules)
+            .map(|rule| {
+                let countries = rule.country_codes.join(", ");
+                (format!("geoip country rule for {countries}"), &rule.lists)
+            });
+        for (user, lists) in sources.chain(rules) {
+            let Some(lists) = lists else { continue };
+            if lists.is_empty() {
+                return Err(format!("{user} has an empty lists setting"));
+            }
+            reject_repeated(&user, lists)?;
+            if let Some(unknown) = lists.iter().find(|name| !declared.contains(name)) {
+                return Err(format!(
+                    "{user} uses list '{unknown}', which [output] lists does not declare"
+                ));
+            }
+        }
+
+        // An allowlist alone cannot put anything on a list.
+        let blocking = self.blocklists.iter().map(|source| &source.lists).chain(
+            self.geoip
+                .iter()
+                .flat_map(|geoip| geoip.country_rules.iter().map(|rule| &rule.lists)),
+        );
+        for lists in blocking {
+            match lists {
+                Some(lists) => unused.retain(|name| !lists.contains(name)),
+                None => unused.clear(),
+            }
+        }
+        match unused.into_iter().min() {
+            Some(name) => Err(format!(
+                "no blocklist or country rule uses list '{name}' from [output] lists"
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Return refresh scheduling settings when present.
     pub fn schedule_config(&self) -> Result<&ScheduleConfig, Box<dyn std::error::Error>> {
         self.schedule
@@ -173,10 +260,27 @@ impl Config {
     }
 }
 
+const UPGRADING: &str =
+    "configurations from before named lists need changes, see \"Upgrading\" in the README";
+
+fn reject_repeated(user: &str, lists: &[ListName]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    match lists.iter().find(|name| !seen.insert(*name)) {
+        Some(name) => Err(format!("{user} names list '{name}' more than once")),
+        None => Ok(()),
+    }
+}
+
 /// Load configuration from a TOML file.
 pub fn load_config(path: &str) -> Result<Config, Box<dyn std::error::Error>> {
     let content = fs::read_to_string(path)?;
-    let mut config: Config = toml::from_str(&content)?;
+    let mut config: Config = toml::from_str(&content).map_err(|error| {
+        let mut message = error.to_string();
+        if error.message().contains("unknown field `direction`") {
+            message = format!("{}\n{UPGRADING}", message.trim_end());
+        }
+        message
+    })?;
 
     for source in &mut config.blocklists {
         source.list_type = crate::source::ListType::Blocklist;
@@ -199,6 +303,7 @@ pub fn load_config(path: &str) -> Result<Config, Box<dyn std::error::Error>> {
             return Err(format!("duplicate source name '{}'", geoip.name).into());
         }
     }
+    config.validate_lists()?;
 
     Ok(config)
 }
@@ -208,7 +313,8 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::source::{Direction, ListType};
+    use crate::source::ListType;
+    use crate::test_support::lists;
 
     #[test]
     fn loads_sources_with_their_containing_list_type() {
@@ -217,8 +323,12 @@ mod tests {
         fs::write(
             &path,
             r#"
+[output]
+lists = ["inbound"]
+
 [[blocklists]]
 name = "blocked"
+lists = ["inbound"]
 net_list = ["192.0.2.0/24"]
 
 [[allowlists]]
@@ -233,8 +343,8 @@ net_list = ["198.51.100.0/24"]
         assert_eq!(config.blocklists[0].list_type, ListType::Blocklist);
         assert_eq!(config.allowlists[0].list_type, ListType::Allowlist);
         assert_eq!(
-            config.source_by_name("allowed").unwrap().direction,
-            Direction::Inbound
+            config.source_by_name("blocked").unwrap().lists,
+            lists(&["inbound"])
         );
     }
 
@@ -278,7 +388,7 @@ format = "csv"
 
 [[geoip.country_rules]]
 country_codes = ["US"]
-direction = "both"
+lists = ["inbound", "outbound"]
 "#,
         )
         .unwrap();
@@ -358,8 +468,12 @@ timestamp_header = false
     #[test]
     fn test_load_config_valid() {
         let toml_content = r#"
+            [output]
+            lists = ["inbound"]
+
             [[blocklists]]
             name = "source1"
+            lists = ["inbound"]
             url = "http://example.com/list1.txt"
             enabled = true
 
@@ -385,7 +499,7 @@ timestamp_header = false
         assert_eq!(source1.name, "source1");
         assert_eq!(source1.url.as_deref(), Some("http://example.com/list1.txt"));
         assert!(source1.enabled);
-        assert_eq!(source1.direction, Direction::Inbound);
+        assert_eq!(source1.lists, lists(&["inbound"]));
         assert_eq!(source1.list_type, ListType::Blocklist);
 
         let source2 = config.source_by_name("source2").unwrap();
@@ -402,7 +516,7 @@ timestamp_header = false
         );
         assert!(source2.rate_limited);
         assert!(!source2.enabled);
-        assert_eq!(source2.direction, Direction::Inbound);
+        assert_eq!(source2.lists, None);
 
         fs::remove_file(temp_file).unwrap();
     }
@@ -421,6 +535,8 @@ timestamp_header = false
             fs::write(&path, text).unwrap();
             load_config(path.to_str().unwrap()).map_err(|error| error.to_string())
         };
+        let base = "[output]\nlists = [\"a\"]\n[[blocklists]]\nname = \"x\"\nlists = [\"a\"]\nnet_list = []\n";
+        let load = |text: &str| load(&format!("{base}{text}"));
         let names = "name = \"names\"\ndns_list = [\"vpn.example.com\"]\n";
 
         let config = load(&format!("[[allowlists]]\n{names}")).unwrap();
@@ -445,6 +561,91 @@ timestamp_header = false
         ] {
             let error = load(&text).unwrap_err();
             assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn validates_lists() {
+        let load = |text: &str| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("blockmerge.toml");
+            fs::write(&path, text).unwrap();
+            load_config(path.to_str().unwrap()).map_err(|error| error.to_string())
+        };
+        let output = |names: &str| format!("[output]\nlists = [{names}]\n");
+        let source = |kind: &str, extra: &str| {
+            format!("[[{kind}]]\nname = \"my-{kind}\"\nnet_list = []\n{extra}\n")
+        };
+        let geoip = |rule: &str| {
+            format!(
+                "[geoip]\nenabled = false\nservice = \"custom\"\n[geoip.custom]\ndownload_url = \"https://example.com/a.csv\"\nformat = \"csv\"\n[[geoip.country_rules]]\ncountry_codes = [\"XX\"]\n{rule}\n"
+            )
+        };
+        let a = r#"lists = ["a"]"#;
+        let ab = r#"lists = ["a", "b"]"#;
+
+        for valid in [
+            output(r#""a""#) + &source("blocklists", a) + &source("allowlists", ""),
+            output(r#""a", "b""#) + &source("blocklists", ab) + &source("allowlists", a),
+            // A country rule without lists is on both, and disabled sources count as users.
+            output(r#""a", "b""#) + &geoip(""),
+            output(r#""a", "b""#) + &source("blocklists", a) + &geoip(r#"lists = ["b"]"#),
+            output(r#""a""#) + &source("blocklists", &format!("{a}\nenabled = false")),
+        ] {
+            load(&valid).unwrap_or_else(|error| panic!("{error}\n{valid}"));
+        }
+
+        let old = "Upgrading";
+        for (text, message) in [
+            (source("blocklists", a), old),
+            (source("blocklists", ""), old),
+            (source("blocklists", "direction = \"both\""), old),
+            (source("allowlists", "direction = \"both\""), old),
+            (geoip("direction = \"both\""), old),
+            (
+                output(r#""a""#) + &source("blocklists", ""),
+                "blocklist 'my-blocklists' must set lists",
+            ),
+            (output(r#""a", "a""#), "more than once"),
+            (output(r#""../a""#), "invalid list name"),
+            (
+                output(r#""a""#) + &source("blocklists", "lists = []"),
+                "empty lists",
+            ),
+            (
+                output(r#""a""#) + &source("blocklists", r#"lists = ["a", "a"]"#),
+                "source 'my-blocklists' names list 'a' more than once",
+            ),
+            (
+                output(r#""a""#) + &source("blocklists", a) + &source("allowlists", ab),
+                "source 'my-allowlists' uses list 'b'",
+            ),
+            (
+                output(r#""a""#) + &geoip(ab),
+                "geoip country rule for XX uses list 'b'",
+            ),
+            (
+                output(r#""a", "b""#) + &source("blocklists", a) + &source("allowlists", ""),
+                "no blocklist or country rule uses list 'b'",
+            ),
+            // Ignoring a misspelled setting would apply these to every list.
+            (
+                output(r#""a""#)
+                    + &source("blocklists", a)
+                    + &source("allowlists", r#"list = ["a"]"#),
+                "unknown field `list`",
+            ),
+            (
+                output(r#""a""#) + &geoip(r#"list = ["a"]"#),
+                "unknown field `list`",
+            ),
+            (
+                output(r#""a""#) + "dir = \"/tmp\"\n" + &source("blocklists", a),
+                "unknown field `dir`",
+            ),
+        ] {
+            let error = load(&text).expect_err(&text);
+            assert!(error.contains(message), "{error}\n{text}");
         }
     }
 }
