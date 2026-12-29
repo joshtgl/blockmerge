@@ -64,9 +64,14 @@ async fn download_source(
     let body = if let Some(entries) = source.net_list.as_ref() {
         println!("Writing inline source '{name}' to fixture file...");
         entries.join("\n").into_bytes()
+    } else if source.dns_list.is_some() {
+        println!("Writing addresses of DNS source '{name}' to fixture file...");
+        let entries = source.resolve_dns_list().await;
+        let lines: Vec<_> = entries.iter().map(ToString::to_string).collect();
+        lines.join("\n").into_bytes()
     } else {
         let Some(url) = source.url.as_deref() else {
-            return Err(format!("source '{name}' is missing both url and net_list").into());
+            return Err(format!("source '{name}' is missing url, net_list and dns_list").into());
         };
 
         println!("Downloading '{name}' from {}...", url);

@@ -1,6 +1,7 @@
 //! Blocklist retrieval, merging, and output generation.
 
 pub mod config;
+pub mod dns;
 pub mod generation;
 pub mod geoip;
 pub mod offline;

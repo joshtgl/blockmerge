@@ -9,8 +9,8 @@ use reqwest::Client;
 
 use crate::config::Config;
 use crate::generation::{
-    GeneratedBlocklistOutputs, RefreshContext, retrieve_blocklists,
-    retrieve_blocklists_with_resilience,
+    GeneratedBlocklistOutputs, RefreshContext, RetrievedBlocklists, retrieve_blocklists,
+    retrieve_blocklists_after_dns_change, retrieve_blocklists_with_resilience,
 };
 use crate::ranges::IpRanges;
 
@@ -41,23 +41,27 @@ pub fn format_blocklist_output(blocklist: &IpRanges) -> (String, usize) {
     (output, final_entries)
 }
 
-/// Generate rendered inbound and outbound blocklists.
-pub async fn generate_blocklist_outputs(
-    client: &Client,
-    config: &Config,
-) -> Result<GeneratedBlocklistOutputs, Box<dyn std::error::Error>> {
-    let retrieved = retrieve_blocklists(client, config).await?;
+fn render_outputs(retrieved: RetrievedBlocklists) -> GeneratedBlocklistOutputs {
     let (inbound_output, inbound_entries) = format_blocklist_output(&retrieved.blocklists.inbound);
     let (outbound_output, outbound_entries) =
         format_blocklist_output(&retrieved.blocklists.outbound);
-    Ok(GeneratedBlocklistOutputs {
+    GeneratedBlocklistOutputs {
         inbound_output,
         outbound_output,
         inbound_entries,
         outbound_entries,
         successful_sources: retrieved.successful_sources,
         source_outcomes: retrieved.source_outcomes,
-    })
+    }
+}
+
+/// Generate rendered inbound and outbound blocklists.
+pub async fn generate_blocklist_outputs(
+    client: &Client,
+    config: &Config,
+) -> Result<GeneratedBlocklistOutputs, Box<dyn std::error::Error>> {
+    let retrieved = retrieve_blocklists(client, config).await?;
+    Ok(render_outputs(retrieved))
 }
 
 /// Generate rendered blocklists using fresh and eligible cached source bodies.
@@ -67,17 +71,37 @@ pub async fn generate_blocklist_outputs_with_resilience(
     context: &mut RefreshContext,
 ) -> Result<GeneratedBlocklistOutputs, Box<dyn std::error::Error>> {
     let retrieved = retrieve_blocklists_with_resilience(client, config, context).await?;
-    let (inbound_output, inbound_entries) = format_blocklist_output(&retrieved.blocklists.inbound);
-    let (outbound_output, outbound_entries) =
-        format_blocklist_output(&retrieved.blocklists.outbound);
-    Ok(GeneratedBlocklistOutputs {
-        inbound_output,
-        outbound_output,
-        inbound_entries,
-        outbound_entries,
-        successful_sources: retrieved.successful_sources,
-        source_outcomes: retrieved.source_outcomes,
-    })
+    Ok(render_outputs(retrieved))
+}
+
+/// What caused a daemon to refresh its outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshTrigger {
+    /// The configured schedule: retrieve every source.
+    Schedule,
+    /// The DNS interval: look up names, and rebuild only if their addresses changed.
+    Dns,
+}
+
+/// Generate the outputs a daemon needs for `trigger`; `None` leaves the existing ones in place.
+pub async fn generate_triggered_outputs(
+    client: &Client,
+    config: &Config,
+    context: &mut RefreshContext,
+    trigger: RefreshTrigger,
+) -> Result<Option<GeneratedBlocklistOutputs>, Box<dyn std::error::Error>> {
+    match trigger {
+        RefreshTrigger::Schedule => {
+            generate_blocklist_outputs_with_resilience(client, config, context)
+                .await
+                .map(Some)
+        }
+        RefreshTrigger::Dns => Ok(
+            retrieve_blocklists_after_dns_change(client, config, context)
+                .await?
+                .map(render_outputs),
+        ),
+    }
 }
 
 /// Derive inbound and outbound paths from a base output path.
@@ -431,6 +455,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: Some(entries.iter().map(ToString::to_string).collect()),
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction,
@@ -487,6 +512,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: Default::default(),
         };
         let directory = tempfile::tempdir().unwrap();
@@ -705,6 +731,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: Default::default(),
         };
         let client = Client::new();
@@ -823,6 +850,7 @@ mod tests {
                 cron: None,
                 run_on_startup: true,
             }),
+            dns: Default::default(),
             resilience: Default::default(),
         };
         let client = Client::new();

@@ -29,6 +29,9 @@ pub struct SourceConfig {
     pub net_json: Option<String>,
     #[serde(default)]
     pub net_list: Option<Vec<String>>,
+    /// Names whose current addresses are allowlisted.
+    #[serde(default)]
+    pub dns_list: Option<Vec<String>>,
     #[serde(default)]
     pub rate_limited: bool,
     #[serde(default = "default_enabled")]
@@ -70,6 +73,40 @@ pub(crate) enum IpAddrNet {
 }
 
 impl SourceConfig {
+    pub(crate) fn validate_dns_list(&self) -> Result<(), String> {
+        let Some(names) = self.dns_list.as_deref() else {
+            return Ok(());
+        };
+        if self.list_type != ListType::Allowlist {
+            return Err(format!(
+                "source '{}': dns_list is only for allowlists",
+                self.name
+            ));
+        }
+        if self.url.is_some() || self.net_list.is_some() || self.net_json.is_some() {
+            return Err(format!(
+                "source '{}': dns_list cannot be combined with url, net_list or net_json",
+                self.name
+            ));
+        }
+        names
+            .iter()
+            .try_for_each(|name| crate::dns::validate_name(name))
+            .map_err(|error| format!("source '{}': {error}", self.name))
+    }
+
+    /// Look up `dns_list` now, without the addresses remembered from earlier lookups.
+    pub async fn resolve_dns_list(&self) -> Vec<IpNet> {
+        let mut entries = Vec::new();
+        for name in self.dns_list.iter().flatten() {
+            match crate::dns::lookup(name.clone()).await {
+                Ok(addresses) => entries.extend(addresses.into_iter().map(IpNet::from)),
+                Err(error) => eprintln!("  DNS lookup of '{name}' failed: {error}"),
+            }
+        }
+        entries
+    }
+
     /// Parse a source body directly into compact IP range storage.
     pub fn parse_into(&self, body: &str, ranges: &mut IpRangeAccumulator) -> usize {
         self.visit_entries(body, |entry| ranges.add(entry))
@@ -363,6 +400,12 @@ impl SourceConfig {
             let entry_count = self.visit_inline_entries(entries, visit);
             println!("  Found {entry_count} inline entries");
             Ok(entry_count)
+        } else if self.dns_list.is_some() {
+            let entries = self.resolve_dns_list().await;
+            let entry_count = entries.len();
+            println!("  Found {entry_count} addresses");
+            entries.into_iter().for_each(visit);
+            Ok(entry_count)
         } else {
             let body = self.fetch_body(client).await?;
             let entry_count = self.visit_entries(&body, &mut visit);
@@ -446,6 +489,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -535,6 +579,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -556,6 +601,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -579,6 +625,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -600,6 +647,7 @@ mod tests {
             prefix_field: Some(1),
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -621,6 +669,7 @@ mod tests {
             prefix_field: Some(1),
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -642,6 +691,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -663,6 +713,7 @@ mod tests {
             prefix_field: Some(1),
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -684,6 +735,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -703,6 +755,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -722,6 +775,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -742,6 +796,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -761,6 +816,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -782,6 +838,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -802,6 +859,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -822,6 +880,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -842,6 +901,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -862,6 +922,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -885,6 +946,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -907,6 +969,7 @@ mod tests {
             prefix_field: Some(1),
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -927,6 +990,7 @@ mod tests {
             prefix_field: Some(1),
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -947,6 +1011,7 @@ mod tests {
             prefix_field: Some(1),
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -967,6 +1032,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -987,6 +1053,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -1009,6 +1076,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -1032,6 +1100,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -1052,6 +1121,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -1072,6 +1142,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -1092,6 +1163,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -1112,6 +1184,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -1203,6 +1276,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: Some(vec!["10.0.0.0/8".to_string(), "2001:db8::/32".to_string()]),
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Both,

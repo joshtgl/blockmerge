@@ -101,6 +101,33 @@ Cached HTTP sources automatically use `ETag` and `Last-Modified` validators when
 
 State and cached bodies use native per-user application directories through `etcetera`. Override them for containers or services with `--state-file` / `BLOCKMERGE_STATE_FILE` and `--cache-dir` / `BLOCKMERGE_CACHE_DIR`; command-line values take precedence over environment variables. In the container, mount the selected paths when refresh state must survive replacement.
 
+## Allowlists
+
+Addresses in an `[[allowlists]]` source are removed from the generated lists, whichever blocklist they came from. `direction` is `inbound` (default), `outbound` or `both`. A source uses one of `url`, `net_list` or `dns_list`:
+
+```toml
+[[allowlists]]
+name = "own-networks"
+direction = "both"
+net_list = ["198.51.100.0/24", "2001:db8::/32"]
+
+[[allowlists]]
+name = "own-services"
+direction = "both"
+dns_list = ["vpn.example.com", "mail.example.com"]
+
+[dns] # optional, showing the defaults
+interval = "5m"
+grace_period = "1h"
+```
+
+`dns_list` allows the current IPv4 and IPv6 addresses of each name, found with the system resolver. Names are looked up on every refresh. `blockmerge --daemon` and `blockmerge-web` also look them up every `interval`, and when an address changed they rebuild the lists from cached sources without downloading them. With `[resilience] enabled = false` there is no cache, so a change downloads every source again.
+
+- When a lookup fails, the last known addresses stay allowed, including after a restart. A name that has never resolved allows nothing, and the failure is logged.
+- An address that is no longer in the answer stays allowed for `grace_period`, because many services rotate addresses.
+- Whoever controls a name controls what it exempts, so list only names you trust. Names behind a CDN share their addresses with unrelated sites, which become exempt too.
+- Wildcards cannot be looked up.
+
 ## GeoIP country blocks
 
 Configure a supported GeoIP service as an optional source. The database is downloaded no more often than every 24 hours and the last verified snapshot is retained indefinitely while the source remains enabled. Normal blocklist refreshes continue to use that snapshot between GeoIP downloads; allowlists still take precedence over country blocks.

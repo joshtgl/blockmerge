@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use static_web_server::settings::file as sws_file;
 
+use crate::dns::DnsConfig;
 use crate::geoip::GeoIpConfig;
 use crate::source::SourceConfig;
 
@@ -19,6 +20,8 @@ pub struct Config {
     pub allowlists: Vec<SourceConfig>,
     #[serde(default)]
     pub geoip: Option<GeoIpConfig>,
+    #[serde(default)]
+    pub dns: DnsConfig,
     #[serde(default)]
     pub web: Option<WebConfig>,
     #[serde(default)]
@@ -151,6 +154,12 @@ impl Config {
         self.geoip.as_ref().is_some_and(|geoip| geoip.enabled)
     }
 
+    /// Whether any enabled source looks up DNS names.
+    pub fn uses_dns(&self) -> bool {
+        self.sources()
+            .any(|source| source.enabled && source.dns_list.is_some())
+    }
+
     /// Return refresh scheduling settings when present.
     pub fn schedule_config(&self) -> Result<&ScheduleConfig, Box<dyn std::error::Error>> {
         self.schedule
@@ -181,7 +190,9 @@ pub fn load_config(path: &str) -> Result<Config, Box<dyn std::error::Error>> {
         if !names.insert(source.name.clone()) {
             return Err(format!("duplicate source name '{}'", source.name).into());
         }
+        source.validate_dns_list()?;
     }
+    config.dns.validate()?;
     if let Some(geoip) = config.geoip.as_ref() {
         geoip.validate()?;
         if !names.insert(geoip.name.clone()) {
@@ -400,5 +411,40 @@ timestamp_header = false
     fn test_load_config_missing_file() {
         let result = load_config("/tmp/nonexistent_config_12345.toml");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn validates_dns_lists() {
+        let load = |text: &str| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("blockmerge.toml");
+            fs::write(&path, text).unwrap();
+            load_config(path.to_str().unwrap()).map_err(|error| error.to_string())
+        };
+        let names = "name = \"names\"\ndns_list = [\"vpn.example.com\"]\n";
+
+        let config = load(&format!("[[allowlists]]\n{names}")).unwrap();
+        assert!(config.uses_dns());
+        assert_eq!(config.dns, DnsConfig::default());
+
+        for (text, message) in [
+            (format!("[[blocklists]]\n{names}"), "only for allowlists"),
+            (
+                format!("[[allowlists]]\n{names}net_list = []"),
+                "cannot be combined",
+            ),
+            (
+                "[[allowlists]]\nname = \"names\"\ndns_list = [\"*.example.com\"]".to_string(),
+                "not a DNS name",
+            ),
+            ("[dns]\ninterval = \"0s\"".to_string(), "at least 1s"),
+            (
+                "[dns]\ngrace_period = \"soon\"".to_string(),
+                "invalid interval",
+            ),
+        ] {
+            let error = load(&text).unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
     }
 }

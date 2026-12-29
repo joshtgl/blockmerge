@@ -24,7 +24,7 @@ serde_json = "1.0.157"
 static-web-server = { version = "2.44.4", default-features = false, features = ["directory-listing"] }
 sha2 = "0.11.3"
 tempfile = "3.27.0"
-tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-cron-scheduler = "0.15.1"
 toml = "1.2.3"
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }

@@ -62,6 +62,8 @@ pub struct StateFile {
     pub sources: HashMap<String, BlocklistStatus>,
     #[serde(default)]
     pub last_generation: Option<GenerationStatus>,
+    #[serde(default)]
+    pub dns: crate::dns::DnsState,
 }
 
 impl StateFile {
@@ -169,6 +171,7 @@ pub fn save_state(
         version: STATE_VERSION,
         sources: state.sources.clone(),
         last_generation: state.last_generation.clone(),
+        dns: state.dns.clone(),
     };
     let content = serde_json::to_string_pretty(&state)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -321,9 +324,14 @@ mod tests {
         let path = directory.path().join("state.json");
         let mut state = StateFile::default();
         state.record_generation("2026-01-01T00:00:00Z".to_string(), 3, 4, true, true);
+        state.dns.insert(
+            "vpn.example.com".to_string(),
+            [("192.0.2.1".parse().unwrap(), chrono::Utc::now())].into(),
+        );
 
         save_state(&path, &state).unwrap();
 
+        assert_eq!(load_state(&path).unwrap().dns, state.dns);
         assert_eq!(
             load_state(&path).unwrap().last_generation,
             state.last_generation

@@ -6,7 +6,7 @@ use blockmerge::{
     config::{Config, WebConfig, load_config},
     generation::RefreshContext,
     output::{
-        generate_blocklist_outputs_with_resilience, web_asset_output_paths,
+        RefreshTrigger, generate_triggered_outputs, web_asset_output_paths,
         write_generated_outputs_if_changed,
     },
     schedule::{register_schedule, validate_web_runtime_config},
@@ -78,26 +78,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             shared_root.as_ref(),
             refresh_context.as_ref(),
             state_file.as_ref(),
+            RefreshTrigger::Schedule,
         )
         .await?;
     }
 
     let scheduler = JobScheduler::new().await?;
-    register_schedule(&scheduler, schedule, move || {
-        let client = Arc::clone(&shared_client);
-        let config = Arc::clone(&shared_config);
-        let root_dir = Arc::clone(&shared_root);
+    let mut schedules = vec![(schedule, RefreshTrigger::Schedule)];
+    if shared_config.uses_dns() {
+        schedules.push((shared_config.dns.schedule(), RefreshTrigger::Dns));
+    }
+    for (schedule, trigger) in schedules {
+        let shared_client = Arc::clone(&shared_client);
+        let shared_config = Arc::clone(&shared_config);
+        let shared_root = Arc::clone(&shared_root);
         let refresh_context = Arc::clone(&refresh_context);
         let state_file = Arc::clone(&state_file);
-        async move {
-            if let Err(error) =
-                run_refresh(&client, &config, &root_dir, &refresh_context, &state_file).await
-            {
-                eprintln!("Scheduled refresh failed: {error}");
+        register_schedule(&scheduler, schedule, move || {
+            let client = Arc::clone(&shared_client);
+            let config = Arc::clone(&shared_config);
+            let root_dir = Arc::clone(&shared_root);
+            let refresh_context = Arc::clone(&refresh_context);
+            let state_file = Arc::clone(&state_file);
+            async move {
+                if let Err(error) = run_refresh(
+                    &client,
+                    &config,
+                    &root_dir,
+                    &refresh_context,
+                    &state_file,
+                    trigger,
+                )
+                .await
+                {
+                    eprintln!("Scheduled refresh failed: {error}");
+                }
             }
-        }
-    })
-    .await?;
+        })
+        .await?;
+    }
     scheduler.start().await?;
 
     println!(
@@ -120,10 +139,15 @@ async fn run_refresh(
     root_dir: &Path,
     refresh_context: &Mutex<RefreshContext>,
     state_file: &Path,
+    trigger: RefreshTrigger,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut refresh_context = refresh_context.lock().await;
-    let outputs =
-        generate_blocklist_outputs_with_resilience(client, config, &mut refresh_context).await?;
+    let Some(outputs) =
+        generate_triggered_outputs(client, config, &mut refresh_context, trigger).await?
+    else {
+        // Remember when each address was last seen.
+        return save_state(state_file, &refresh_context.state);
+    };
     save_state(state_file, &refresh_context.state)?;
     let (inbound_path, outbound_path) = web_asset_output_paths(root_dir);
     let written = write_generated_outputs_if_changed(
@@ -132,6 +156,7 @@ async fn run_refresh(
         &outputs,
         config.output.timestamp_header,
     )?;
+    refresh_context.dns_pending = false;
     println!(
         "Refreshed web assets in {} (inbound: {} {}, outbound: {} {})",
         root_dir.display(),

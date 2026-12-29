@@ -98,6 +98,9 @@ pub struct RefreshContext {
     pub policy: ResiliencePolicy,
     pub state: StateFile,
     pub cache_dir: PathBuf,
+    /// Whether addresses from DNS may differ from the written outputs. Callers clear it after
+    /// writing. It starts set because the previous run may have stopped in between.
+    pub dns_pending: bool,
 }
 
 impl RefreshContext {
@@ -106,6 +109,7 @@ impl RefreshContext {
             policy,
             state,
             cache_dir,
+            dns_pending: true,
         }
     }
 }
@@ -561,6 +565,7 @@ pub async fn retrieve_blocklists_with_resilience(
     context: &mut RefreshContext,
 ) -> Result<RetrievedBlocklists, Box<dyn std::error::Error>> {
     prune_inactive_sources(config, context);
+    refresh_dns(config, context).await?;
 
     let mut ranges = RangeAccumulators::default();
     let mut successful_sources = Vec::new();
@@ -568,8 +573,7 @@ pub async fn retrieve_blocklists_with_resilience(
 
     for source in config.sources().filter(|source| source.enabled) {
         println!("Processing '{}'...", source.name);
-        if source.net_list.is_some() {
-            fetch_source(client, source, &mut ranges).await?;
+        if add_local_source(source, &context.state, &mut ranges) {
             source_outcomes.push(SourceRefreshOutcome::Inline {
                 name: source.name.clone(),
             });
@@ -685,6 +689,121 @@ pub async fn retrieve_blocklists_with_resilience(
         successful_sources,
         source_outcomes,
     })
+}
+
+async fn refresh_dns(
+    config: &Config,
+    context: &mut RefreshContext,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if crate::dns::refresh(
+        config,
+        &mut context.state.dns,
+        Utc::now(),
+        crate::dns::lookup,
+    )
+    .await?
+    {
+        context.dns_pending = true;
+    }
+    Ok(())
+}
+
+/// Add a source that needs no download; `false` if it needs one.
+fn add_local_source(
+    source: &crate::source::SourceConfig,
+    state: &StateFile,
+    ranges: &mut RangeAccumulators,
+) -> bool {
+    let entry_count = if let Some(entries) = source.net_list.as_deref() {
+        source.visit_inline_entries(entries, |entry| {
+            ranges.add(source.list_type, source.direction, entry)
+        })
+    } else if let Some(names) = source.dns_list.as_deref() {
+        let mut entry_count = 0;
+        for address in names
+            .iter()
+            .filter_map(|name| state.dns.get(name))
+            .flat_map(|known| known.keys())
+        {
+            ranges.add(source.list_type, source.direction, (*address).into());
+            entry_count += 1;
+        }
+        entry_count
+    } else {
+        return false;
+    };
+    println!("  Found {entry_count} inline entries");
+    true
+}
+
+/// Look up DNS names between full refreshes and rebuild the blocklists if their addresses changed.
+///
+/// Sources are taken from the cache as the last refresh left them. They are only downloaded again
+/// when caching is disabled or a cached body is damaged. Returns `None` when there is nothing to
+/// rebuild, or when a source has never been retrieved and the next full refresh has to come first.
+pub async fn retrieve_blocklists_after_dns_change(
+    client: &Client,
+    config: &Config,
+    context: &mut RefreshContext,
+) -> Result<Option<RetrievedBlocklists>, Box<dyn std::error::Error>> {
+    refresh_dns(config, context).await?;
+    if !context.dns_pending {
+        return Ok(None);
+    }
+    if context.policy.enabled {
+        // Box<dyn Error> is not Send, so it must not be held across the refresh await.
+        match rebuild_from_cache(config, context).map_err(|error| error.to_string()) {
+            Ok(rebuilt) => return Ok(rebuilt),
+            Err(error) => eprintln!("Cannot rebuild from cached sources: {error}; refreshing them"),
+        }
+    }
+    retrieve_blocklists_with_resilience(client, config, context)
+        .await
+        .map(Some)
+}
+
+fn rebuild_from_cache(
+    config: &Config,
+    context: &mut RefreshContext,
+) -> Result<Option<RetrievedBlocklists>, Box<dyn std::error::Error>> {
+    let mut ranges = RangeAccumulators::default();
+    let mut source_outcomes = Vec::new();
+    for source in config.sources().filter(|source| source.enabled) {
+        if add_local_source(source, &context.state, &mut ranges) {
+            source_outcomes.push(SourceRefreshOutcome::Inline {
+                name: source.name.clone(),
+            });
+            continue;
+        }
+        if context.state.source(&source.name).is_none() {
+            return Ok(None);
+        }
+        // Without a cached body the last refresh had to omit the source as well.
+        if let Some(body) = read_persistent_cached_body(&source.name, context)? {
+            parse_source_body(source, std::str::from_utf8(&body)?, &mut ranges);
+            source_outcomes.push(SourceRefreshOutcome::Cached {
+                name: source.name.clone(),
+            });
+        }
+    }
+    if let Some(geoip) = config.geoip.as_ref().filter(|geoip| geoip.enabled) {
+        if context.state.source(&geoip.name).is_none() {
+            return Ok(None);
+        }
+        if let Some(body) = read_persistent_cached_body(&geoip.name, context)? {
+            let entries = geoip.parse_database(&body)?;
+            ranges.inbound_blocklist.append(entries.inbound);
+            ranges.outbound_blocklist.append(entries.outbound);
+            source_outcomes.push(SourceRefreshOutcome::Cached {
+                name: geoip.name.clone(),
+            });
+        }
+    }
+    Ok(Some(RetrievedBlocklists {
+        blocklists: ranges.finalize(),
+        successful_sources: Vec::new(),
+        source_outcomes,
+    }))
 }
 
 async fn add_geoip_with_resilience(
@@ -1102,6 +1221,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: Some(entries.iter().map(ToString::to_string).collect()),
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction,
@@ -1119,6 +1239,7 @@ mod tests {
             prefix_field: None,
             net_json: None,
             net_list: None,
+            dns_list: None,
             rate_limited: false,
             enabled: true,
             direction: Direction::Inbound,
@@ -1133,6 +1254,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: ResilienceConfig::default(),
         }
     }
@@ -1512,6 +1634,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: ResilienceConfig::default(),
         };
 
@@ -1578,6 +1701,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: ResilienceConfig::default(),
         };
 
@@ -1648,6 +1772,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: ResilienceConfig::default(),
         };
         let directory = tempfile::tempdir().unwrap();
@@ -1689,6 +1814,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: ResilienceConfig::default(),
         };
         let directory = tempfile::tempdir().unwrap();
@@ -1996,6 +2122,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: Default::default(),
         };
 
@@ -2033,6 +2160,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: Default::default(),
         };
 
@@ -2076,6 +2204,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: Default::default(),
         };
         let client = Client::new();
@@ -2134,6 +2263,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: Default::default(),
         };
         let client = Client::new();
@@ -2168,6 +2298,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: Default::default(),
         };
         let client = Client::new();
@@ -2232,6 +2363,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: Default::default(),
         };
         let client = Client::new();
@@ -2299,6 +2431,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: Default::default(),
         };
         let client = Client::new();
@@ -2362,6 +2495,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: Default::default(),
         };
         let client = Client::new();
@@ -2416,6 +2550,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: Default::default(),
         };
         let client = Client::new();
@@ -2485,6 +2620,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: Default::default(),
         };
         let client = Client::new();
@@ -2535,6 +2671,7 @@ mod tests {
             web: None,
             output: Default::default(),
             schedule: None,
+            dns: Default::default(),
             resilience: Default::default(),
         };
         let client = Client::new();
@@ -2552,5 +2689,131 @@ mod tests {
         );
         blocklist.assert_async().await;
         allowlist.assert_async().await;
+    }
+
+    /// A blocklist from `url` and an allowlist for a name that never resolves, so that only the
+    /// addresses put in the state count.
+    fn dns_config(url: String) -> Config {
+        let mut names = inline_source("names", ListType::Allowlist, Direction::Inbound, &[]);
+        names.net_list = None;
+        names.dns_list = Some(vec!["host.invalid".to_string()]);
+        let mut config = resilient_config(remote_source("remote", url));
+        config.allowlists.push(names);
+        config
+    }
+
+    fn allow(context: &mut RefreshContext, address: &str) {
+        let known = [(address.parse().unwrap(), Utc::now())].into();
+        context.state.dns.insert("host.invalid".to_string(), known);
+        context.dns_pending = true;
+    }
+
+    fn inbound(retrieved: &RetrievedBlocklists) -> Vec<Ipv4Net> {
+        retrieved.blocklists.inbound.ipv4_networks().collect()
+    }
+
+    fn dns_context(directory: &tempfile::TempDir, enabled: bool) -> RefreshContext {
+        let policy = ResiliencePolicy {
+            enabled,
+            max_stale_age: std::time::Duration::from_secs(3600),
+            max_consecutive_failures: 4,
+        };
+        RefreshContext::new(policy, StateFile::default(), directory.path().join("cache"))
+    }
+
+    #[tokio::test]
+    async fn dns_changes_rebuild_from_the_cache() {
+        let mut server = Server::new_async().await;
+        let download = server
+            .mock("GET", "/list")
+            .with_body("192.0.2.0/31\n192.0.2.4\n")
+            .expect(1)
+            .create_async()
+            .await;
+        let config = dns_config(format!("{}/list", server.url()));
+        let directory = tempfile::tempdir().unwrap();
+        let mut context = dns_context(&directory, true);
+        let client = Client::new();
+        allow(&mut context, "192.0.2.0");
+
+        let full = retrieve_blocklists_with_resilience(&client, &config, &mut context)
+            .await
+            .unwrap();
+        let expected: Vec<Ipv4Net> = ["192.0.2.1/32", "192.0.2.4/32"]
+            .map(|net| net.parse().unwrap())
+            .into();
+        assert_eq!(inbound(&full), expected);
+
+        context.dns_pending = false;
+        let unchanged = retrieve_blocklists_after_dns_change(&client, &config, &mut context)
+            .await
+            .unwrap();
+        assert!(unchanged.is_none());
+
+        allow(&mut context, "192.0.2.4");
+        let rebuilt = retrieve_blocklists_after_dns_change(&client, &config, &mut context)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected: Vec<Ipv4Net> = vec!["192.0.2.0/31".parse().unwrap()];
+        assert_eq!(inbound(&rebuilt), expected);
+        assert!(
+            context.dns_pending,
+            "only a written output settles the change"
+        );
+        download.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn dns_changes_wait_for_sources_that_were_never_retrieved() {
+        let mut server = Server::new_async().await;
+        let download = server.mock("GET", "/list").expect(0).create_async().await;
+        let config = dns_config(format!("{}/list", server.url()));
+        let directory = tempfile::tempdir().unwrap();
+        let mut context = dns_context(&directory, true);
+        allow(&mut context, "192.0.2.0");
+
+        let rebuilt = retrieve_blocklists_after_dns_change(&Client::new(), &config, &mut context)
+            .await
+            .unwrap();
+
+        assert!(rebuilt.is_none());
+        assert!(context.dns_pending);
+        download.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn dns_changes_download_sources_that_have_no_usable_cache() {
+        for caching in [true, false] {
+            let mut server = Server::new_async().await;
+            let download = server
+                .mock("GET", "/list")
+                .with_body("192.0.2.0/31\n")
+                .expect(2)
+                .create_async()
+                .await;
+            let config = dns_config(format!("{}/list", server.url()));
+            let directory = tempfile::tempdir().unwrap();
+            let mut context = dns_context(&directory, caching);
+            let client = Client::new();
+            retrieve_blocklists_with_resilience(&client, &config, &mut context)
+                .await
+                .unwrap();
+            if caching {
+                let status = context.state.source("remote").unwrap();
+                let cached = status.cached_source.as_ref().unwrap();
+                fs::write(context.cache_dir.join(&cached.cache_file), "damaged").unwrap();
+            }
+            allow(&mut context, "192.0.2.0");
+
+            let rebuilt = retrieve_blocklists_after_dns_change(&client, &config, &mut context)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let expected: Vec<Ipv4Net> = vec!["192.0.2.1/32".parse().unwrap()];
+            assert_eq!(inbound(&rebuilt), expected);
+            download.assert_async().await;
+        }
     }
 }
