@@ -1,6 +1,6 @@
 # Blockmerge
 
-`blockmerge` retrieves configured IP blocklists and merges them into one or more named lists, each written to its own file. All binaries default to `blockmerge.toml`; `blockmerge-web` reads its optional `[web]` section from that same file.
+`blockmerge` retrieves configured IP blocklists and merges them into one or more named lists, each written to its own file. All binaries default to `blockmerge.toml`. The daemon can also [serve the lists](#api).
 
 ## Lists
 
@@ -53,11 +53,9 @@ connections = "new"
 udp = "track"
 ```
 
-### Fetching lists from another machine
+### `lists.json`
 
-`blockmerge-web` refreshes the lists on the same schedule and serves them over HTTP, for example at `http://host:8080/scanners.txt`. It writes them to its own web root instead of `directory`. Clients that send `If-Modified-Since` only download a list again when it has changed.
-
-`lists.json`, which every mode writes beside the lists, describes them:
+Every refresh also writes `lists.json` beside the lists, to describe them:
 
 ```json
 {
@@ -76,8 +74,6 @@ udp = "track"
 
 Unchanged list files are not rewritten, so use `generated_at` to see whether refreshes still happen.
 
-The web server has no login and no encryption. Whoever can change its answers decides what its clients block, so keep it on a private network or behind an HTTPS proxy.
-
 ### Upgrading
 
 Configurations from before named lists are refused. To keep the two files that earlier versions wrote:
@@ -95,6 +91,56 @@ Configurations from before named lists are refused. To keep the two files that e
 
 Misspelled settings of sources, country rules and `[output]` are now errors as well. In the state file, `version` is 2 and `last_generation` has a `lists` table. Cached sources and DNS addresses are kept.
 
+## API
+
+The daemon can serve the lists to other machines, and answer questions about them. Both are off by default:
+
+```toml
+[api]
+lists = ["0.0.0.0:8080", "[::]:8080"]     # only the list files and lists.json
+full = ["unix:/run/blockmerge/api.sock"]  # also lookup, sources and health
+```
+
+Addresses are `IP:port`, `[IPv6]:port` or `unix:/path`. `[::]` covers IPv6 only, so add `0.0.0.0` for IPv4.
+
+| Request | Served on | Answer |
+| --- | --- | --- |
+| `/<name>.txt`, `/lists.json` | `lists` and `full` | The generated files. Clients that send `If-Modified-Since` only download a list again when it has changed. |
+| `/v1/lookup?ip=192.0.2.5` | `full` | The lists that contain the address, and the sources that do |
+| `/v1/sources` | `full` | How the last download of every source went |
+| `/v1/health` | `full` | Status 200, or 503 when no lists were written yet or the last refresh failed |
+
+The API is read-only. **It has no login and no encryption:**
+
+- Whoever can change the answers on their way decides what your clients block. Keep `lists` on a private network or behind an HTTPS proxy.
+- `full` shows the names and state of your sources, so prefer a Unix socket. Its mode is 0660: the user and group that Blockmerge runs as can use it. The directory must exist.
+
+A lookup explains why an address is blocked, or why it is not:
+
+```console
+$ curl --unix-socket /run/blockmerge/api.sock 'http://localhost/v1/lookup?ip=192.0.2.5'
+{
+  "address": "192.0.2.5",
+  "lists": [{ "name": "scanners", "entry": "192.0.2.0/24" }],
+  "matches": [
+    { "source": "scanner-feed", "type": "blocklist", "entry": "192.0.2.0/24", "lists": ["scanners", "hostile"] },
+    { "source": "own-networks", "type": "allowlist", "entry": "192.0.2.0/28", "lists": ["hostile"] }
+  ],
+  "unavailable": []
+}
+```
+
+- `lists` comes from the written files. Here the allowlist keeps the address off `hostile`.
+- `matches` has the most specific entry of each source, with `dns_name` or `country` where that is the reason.
+- `unavailable` names downloaded sources that have no usable cached copy to search. With `[resilience] enabled = false` that is all of them except the country database.
+- Lookups read the files from disk, one at a time. With millions of entries one takes about a second. When too many wait, further ones get status 503.
+
+`/v1/health` stays 200 when a single source fails, and names it in `failing_sources`. A refresh that hangs shows as an old `refresh_running_since`.
+
+Each address accepts 64 connections at a time, and a connection lasts at most 10 minutes. Put a web server or proxy in front of the output directory to serve many clients, or for compression.
+
+To build without the API, use `cargo build --release --no-default-features`.
+
 ## Containers
 
 Build all container variants locally with Docker Buildx:
@@ -109,16 +155,14 @@ The resulting images are:
 
 | Image | Purpose |
 | --- | --- |
-| `blockmerge:debian` | Scheduled file-writing daemon on Debian |
-| `blockmerge:alpine` | Scheduled file-writing daemon on Alpine |
-| `blockmerge-web:debian` | HTTP server on Debian |
-| `blockmerge-web:alpine` | HTTP server on Alpine |
+| `blockmerge:debian` | Scheduled daemon on Debian |
+| `blockmerge:alpine` | Scheduled daemon on Alpine |
 
 Container processes run as UID/GID `10001`. On Linux, ensure bind-mounted writable directories belong to that user before starting a container:
 
 ```bash
-mkdir -p data output public
-sudo chown -R 10001:10001 data output public
+mkdir -p data output
+sudo chown -R 10001:10001 data output
 ```
 
 Run the scheduled daemon, which writes generated lists to the local `output` directory and preserves refresh state in `data`:
@@ -141,17 +185,7 @@ docker run --rm \
   blockmerge:alpine --config /app/config/blockmerge.toml
 ```
 
-Run the web server and persist both its refresh data and generated public assets:
-
-```bash
-docker run --detach --name blockmerge-web --publish 8080:8080 \
-  --volume "$PWD/blockmerge.toml:/app/config/blockmerge.toml:ro" \
-  --volume "$PWD/data:/app/data" \
-  --volume "$PWD/public:/app/public" \
-  blockmerge-web:alpine
-```
-
-The web image serves `/app/public` on port 8080. If the `[web]` configuration selects another root directory, mount that path instead and ensure it is writable by UID/GID `10001`.
+To serve the lists as well, set `[api] lists = ["0.0.0.0:8080"]` and add `--publish 8080:8080`.
 
 ## Scheduled daemon
 
@@ -205,7 +239,7 @@ interval = "5m"
 grace_period = "1h"
 ```
 
-`dns_list` allows the current IPv4 and IPv6 addresses of each name, found with the system resolver. Names are looked up on every refresh. `blockmerge --daemon` and `blockmerge-web` also look them up every `interval`, and when an address changed they rebuild the lists from cached sources without downloading them. With `[resilience] enabled = false` there is no cache, so a change downloads every source again.
+`dns_list` allows the current IPv4 and IPv6 addresses of each name, found with the system resolver. Names are looked up on every refresh. `blockmerge --daemon` also looks them up every `interval`, and when an address changed it rebuilds the lists from cached sources without downloading them. With `[resilience] enabled = false` there is no cache, so a change downloads every source again.
 
 - When a lookup fails, the last known addresses stay allowed, including after a restart. A name that has never resolved allows nothing, and the failure is logged.
 - An address that is no longer in the answer stays allowed for `grace_period`, because many services rotate addresses.
