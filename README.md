@@ -1,6 +1,99 @@
 # Blockmerge
 
-`blockmerge` retrieves configured IP blocklists, merges them, and writes inbound and outbound outputs. All binaries default to `blockmerge.toml`; `blockmerge-web` reads its optional `[web]` section from that same file.
+`blockmerge` retrieves configured IP blocklists and merges them into one or more named lists, each written to its own file. All binaries default to `blockmerge.toml`; `blockmerge-web` reads its optional `[web]` section from that same file.
+
+## Lists
+
+Declare the lists to generate, and say for each source which lists it belongs on:
+
+```toml
+[output]
+lists = ["scanners", "hostile"]   # required; writes scanners.txt and hostile.txt
+directory = "output"              # the default; also --output-dir / BLOCKMERGE_OUTPUT_DIR
+timestamp_header = true           # the default; false for CIDR-only output
+
+[[blocklists]]
+name = "scanner-feed"
+url = "https://example.com/scanners.txt"
+lists = ["scanners"]
+
+[[blocklists]]
+name = "botnet-feed"
+url = "https://example.com/botnets.txt"
+lists = ["scanners", "hostile"]
+
+[[allowlists]]                    # no lists: applies to every list
+name = "own-networks"
+net_list = ["198.51.100.0/24", "2001:db8::/32"]
+```
+
+- A list name has 1 to 32 of the characters `a-z 0-9 _ -` and starts with a letter.
+- Every `[[blocklists]]` source must set `lists`.
+- [Allowlists](#allowlists) and [country rules](#geoip-country-blocks) without `lists` apply to every list, including lists you add later.
+- Files of lists that you remove or rename are left in place, because something may still be reading them. Delete them yourself.
+
+What a list is used for is up to the program that reads it. With cidrwall, for example, one list can be cut off completely while another may still answer connections from your side:
+
+```toml
+[lists]
+scanners = "/var/lib/blockmerge/output/scanners.txt"
+hostile = "/var/lib/blockmerge/output/hostile.txt"
+
+[zones]
+WAN = ["eth0"]
+
+[[xdp.rules]]
+list = "hostile"
+ingress_zones = ["WAN"]
+
+[[xdp.rules]]
+list = "scanners"
+ingress_zones = ["WAN"]
+connections = "new"
+udp = "track"
+```
+
+### Fetching lists from another machine
+
+`blockmerge-web` refreshes the lists on the same schedule and serves them over HTTP, for example at `http://host:8080/scanners.txt`. It writes them to its own web root instead of `directory`. Clients that send `If-Modified-Since` only download a list again when it has changed.
+
+`lists.json`, which every mode writes beside the lists, describes them:
+
+```json
+{
+  "version": 1,
+  "generated_at": "2026-12-29T12:00:00.123456789+00:00",
+  "lists": [
+    {
+      "name": "scanners",
+      "file": "scanners.txt",
+      "entries": 120000,
+      "changed_at": "2026-12-29T06:00:00.123456789+00:00"
+    }
+  ]
+}
+```
+
+Unchanged list files are not rewritten, so use `generated_at` to see whether refreshes still happen.
+
+The web server has no login and no encryption. Whoever can change its answers decides what its clients block, so keep it on a private network or behind an HTTPS proxy.
+
+### Upgrading
+
+Configurations from before named lists are refused. To keep the two files that earlier versions wrote:
+
+| Before | Now |
+| --- | --- |
+| | `[output]` `lists = ["inbound", "outbound"]` |
+| Blocklist with `direction = "inbound"` or without `direction` | `lists = ["inbound"]` |
+| `direction = "outbound"` | `lists = ["outbound"]` |
+| `direction = "both"` | `lists = ["inbound", "outbound"]` |
+| Allowlist or country rule without `direction` | `lists = ["inbound"]`; without `lists` it now applies to every list |
+| `--inbound-output`, `--outbound-output` and their environment variables | `--output-dir` / `BLOCKMERGE_OUTPUT_DIR`; files are always named `<name>.txt` |
+| Default files `blocklist_output_inbound.txt` and `blocklist_output_outbound.txt` | `output/inbound.txt` and `output/outbound.txt` |
+| `blockmerge-offline-generate --output FILE` | `--output-dir DIRECTORY` |
+
+Misspelled settings of sources, country rules and `[output]` are now errors as well. In the state file, `version` is 2 and `last_generation` has a `lists` table. Cached sources and DNS addresses are kept.
 
 ## Containers
 
@@ -64,16 +157,9 @@ The web image serves `/app/public` on port 8080. If the `[web]` configuration se
 
 Run `blockmerge --daemon` to refresh blocklists continuously using the required `[schedule]` section. It honors `run_on_startup`, accepts either `interval` or `cron`, retains the configured refresh state/cache between runs, and exits cleanly on Ctrl-C or SIGTERM.
 
-The default one-shot command writes `blocklist_output_inbound.txt` and `blocklist_output_outbound.txt`. Set `--inbound-output` / `BLOCKMERGE_INBOUND_OUTPUT` and `--outbound-output` / `BLOCKMERGE_OUTBOUND_OUTPUT` to choose independent paths. This is useful when mounting files from a container.
+Without `--daemon`, `blockmerge` refreshes the lists once and exits.
 
-Generated output has a `# Blockmerge updated at ...` UTC timestamp header by default. Configure it with:
-
-```toml
-[output]
-timestamp_header = true # set false for CIDR-only output
-```
-
-Blockmerge compares generated CIDR content with the existing file, ignoring that header. Unchanged directional lists are not rewritten, so their timestamp records the last actual list-content update.
+Generated files start with a `# Blockmerge updated at ...` UTC timestamp by default; see `timestamp_header` above. Blockmerge compares the generated CIDRs with the existing file, ignoring that header. Unchanged lists are not rewritten, so their timestamp records the last actual change.
 
 ### Large-list memory validation
 
@@ -103,17 +189,15 @@ State and cached bodies use native per-user application directories through `etc
 
 ## Allowlists
 
-Addresses in an `[[allowlists]]` source are removed from the generated lists, whichever blocklist they came from. `direction` is `inbound` (default), `outbound` or `both`. A source uses one of `url`, `net_list` or `dns_list`:
+Addresses in an `[[allowlists]]` source are removed from the generated lists, whichever blocklist they came from. Set `lists` to limit one to some lists. A source uses one of `url`, `net_list` or `dns_list`:
 
 ```toml
 [[allowlists]]
 name = "own-networks"
-direction = "both"
 net_list = ["198.51.100.0/24", "2001:db8::/32"]
 
 [[allowlists]]
 name = "own-services"
-direction = "both"
 dns_list = ["vpn.example.com", "mail.example.com"]
 
 [dns] # optional, showing the defaults
@@ -143,13 +227,14 @@ api_key_env = "IPLOCATE_API_KEY"
 # api_key = "optional-inline-fallback"
 
 [[geoip.country_rules]]
-country_codes = ["RU", "CN"]
-direction = "inbound"
+country_codes = ["XA", "XB"]
+lists = ["scanners"]
 
-[[geoip.country_rules]]
-country_codes = ["IR"]
-direction = "both"
+[[geoip.country_rules]]           # no lists: applies to every list
+country_codes = ["XC"]
 ```
+
+A rule without `lists` also covers lists you add later. If you then add a list whose addresses are cut off completely, those countries are cut off too, so give the rule `lists` to prevent that. Blockmerge logs where each rule applies when it starts. A country that several rules name is on all of their lists.
 
 Use a custom service when it provides a CSV or ZIP-compressed CSV with network and country-code columns:
 
