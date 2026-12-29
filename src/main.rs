@@ -7,6 +7,7 @@ use blockmerge::{
     output::{RefreshTrigger, refresh},
     schedule::{register_schedule, validate_runtime_config},
     state::load_state,
+    status::StatusBoard,
     storage::resolve_storage_paths,
 };
 use clap::Parser;
@@ -56,6 +57,9 @@ async fn run_once(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     println!("Loading configuration from {}...", args.config);
     let config = load_config(&args.config)?;
     config.log_country_rules();
+    if config.api.is_some() {
+        println!("Ignoring [api], which only applies with --daemon.");
+    }
     let output_dir = args
         .output_dir
         .unwrap_or_else(|| config.output.directory.clone());
@@ -86,11 +90,8 @@ async fn run_daemon(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let storage = resolve_storage_paths(args.state_file, args.cache_dir)?;
     let state = load_state(&storage.state_file)?;
 
-    let refresh_context = Arc::new(Mutex::new(RefreshContext::new(
-        config.resilience_policy()?,
-        state,
-        storage.cache_dir,
-    )));
+    let context = RefreshContext::new(config.resilience_policy()?, state, storage.cache_dir);
+    let status = Arc::new(StatusBoard::new(&context));
     let shared_config = Arc::new(config);
     let shared_client = Arc::new(build_client()?);
     let state_file = Arc::new(storage.state_file);
@@ -99,12 +100,24 @@ async fn run_daemon(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| shared_config.output.directory.clone()),
     );
 
+    // Before the first refresh, so that an address that is taken is noticed at once and files from
+    // an earlier run are served meanwhile.
+    #[cfg(feature = "api")]
+    let _api = blockmerge::api::start(
+        Arc::clone(&shared_config),
+        &output_dir,
+        &context.cache_dir,
+        Arc::clone(&status),
+    )?;
+    let refresh_context = Arc::new(Mutex::new(context));
+
     if schedule.run_on_startup {
         run_refresh(
             shared_client.as_ref(),
             shared_config.as_ref(),
             output_dir.as_ref(),
             refresh_context.as_ref(),
+            status.as_ref(),
             state_file.as_ref(),
             RefreshTrigger::Schedule,
         )
@@ -121,12 +134,14 @@ async fn run_daemon(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let shared_config = Arc::clone(&shared_config);
         let output_dir = Arc::clone(&output_dir);
         let refresh_context = Arc::clone(&refresh_context);
+        let status = Arc::clone(&status);
         let state_file = Arc::clone(&state_file);
         register_schedule(&scheduler, schedule, move || {
             let client = Arc::clone(&shared_client);
             let config = Arc::clone(&shared_config);
             let output_dir = Arc::clone(&output_dir);
             let refresh_context = Arc::clone(&refresh_context);
+            let status = Arc::clone(&status);
             let state_file = Arc::clone(&state_file);
             async move {
                 if let Err(error) = run_refresh(
@@ -134,6 +149,7 @@ async fn run_daemon(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     &config,
                     &output_dir,
                     &refresh_context,
+                    &status,
                     &state_file,
                     trigger,
                 )
@@ -166,11 +182,13 @@ async fn run_refresh(
     config: &blockmerge::config::Config,
     output_dir: &std::path::Path,
     refresh_context: &Mutex<RefreshContext>,
+    status: &StatusBoard,
     state_file: &std::path::Path,
     trigger: RefreshTrigger,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut context = refresh_context.lock().await;
-    refresh(
+    status.started();
+    let result = refresh(
         client,
         config,
         output_dir,
@@ -178,8 +196,9 @@ async fn run_refresh(
         state_file,
         trigger,
     )
-    .await
-    .map(|_| ())
+    .await;
+    status.finished(trigger, &result, &context);
+    result.map(|_| ())
 }
 
 #[cfg(unix)]

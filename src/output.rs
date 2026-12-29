@@ -21,7 +21,7 @@ const TIMESTAMP_HEADER_PREFIX: &str = "# Blockmerge updated at ";
 const COMPARISON_BUFFER_SIZE: usize = 64 * 1024;
 
 /// Describes the generated lists for programs that fetch them.
-const INDEX_FILE: &str = "lists.json";
+pub(crate) const INDEX_FILE: &str = "lists.json";
 const INDEX_VERSION: u32 = 1;
 
 /// A list's file after a refresh.

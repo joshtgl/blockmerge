@@ -51,6 +51,32 @@ pub enum SourceRefreshOutcome {
     Cached { name: String },
 }
 
+impl SourceRefreshOutcome {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Inline { name }
+            | Self::Fresh { name }
+            | Self::NotModified { name }
+            | Self::Stale { name, .. }
+            | Self::Unavailable { name }
+            | Self::Expired { name, .. }
+            | Self::Cached { name } => name,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Inline { .. } => "inline",
+            Self::Fresh { .. } => "fresh",
+            Self::NotModified { .. } => "not_modified",
+            Self::Stale { .. } => "stale",
+            Self::Unavailable { .. } => "unavailable",
+            Self::Expired { .. } => "expired",
+            Self::Cached { .. } => "cached",
+        }
+    }
+}
+
 enum CachedHttpResponse {
     Modified {
         response: Response,
@@ -102,6 +128,8 @@ pub struct RefreshContext {
     /// Whether addresses from DNS may differ from the written outputs. Callers clear it after
     /// writing. It starts set because the previous run may have stopped in between.
     pub dns_pending: bool,
+    /// How each source fared in the last refresh that was not a rebuild from the cache.
+    pub outcomes: Vec<SourceRefreshOutcome>,
 }
 
 impl RefreshContext {
@@ -111,6 +139,7 @@ impl RefreshContext {
             state,
             cache_dir,
             dns_pending: true,
+            outcomes: Vec::new(),
         }
     }
 }
@@ -588,6 +617,7 @@ pub async fn retrieve_blocklists_with_resilience(
         &mut source_outcomes,
     )
     .await;
+    context.outcomes.clone_from(&source_outcomes);
 
     Ok(RetrievedBlocklists {
         lists: ranges,
@@ -1008,13 +1038,22 @@ fn read_persistent_cached_body(
     let Some(cached_source) = status.cached_source else {
         return Ok(None);
     };
-    let path = checked_cache_path(&context.cache_dir, &cached_source.cache_file)?;
-    let body = fs::read(path)?;
-    if sha256_hex(&body) != cached_source.sha256 {
-        expire_source_cache(&context.cache_dir.clone(), source_name, context);
-        return Err("cached source checksum mismatch".into());
+    match read_cached_body(&context.cache_dir, &cached_source)? {
+        Some(body) => Ok(Some(body)),
+        None => {
+            expire_source_cache(&context.cache_dir.clone(), source_name, context);
+            Err("cached source checksum mismatch".into())
+        }
     }
-    Ok(Some(body))
+}
+
+/// Read a cached body; `None` if it does not match its checksum.
+pub(crate) fn read_cached_body(
+    cache_dir: &Path,
+    cached_source: &CachedSource,
+) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    let body = fs::read(checked_cache_path(cache_dir, &cached_source.cache_file)?)?;
+    Ok((sha256_hex(&body) == cached_source.sha256).then_some(body))
 }
 
 fn read_eligible_cached_body(
@@ -1151,6 +1190,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: None,
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -1527,6 +1567,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: Some(geoip_config(url)),
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -1592,6 +1633,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: Some(geoip_config(url)),
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -1663,6 +1705,7 @@ mod tests {
             )],
             geoip: Some(geoip_config(format!("{}/country.zip", server.url()))),
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -1704,6 +1747,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: Some(geoip_config("http://127.0.0.1/unreachable.zip".to_string())),
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -2006,6 +2050,7 @@ mod tests {
             )],
             geoip: None,
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -2044,6 +2089,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: None,
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -2087,6 +2133,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: None,
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -2144,6 +2191,7 @@ mod tests {
             )],
             geoip: None,
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -2178,6 +2226,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: None,
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -2239,6 +2288,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: None,
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -2299,6 +2349,7 @@ mod tests {
             )],
             geoip: None,
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -2360,6 +2411,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: None,
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -2413,6 +2465,7 @@ mod tests {
             allowlists: Vec::new(),
             geoip: None,
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -2481,6 +2534,7 @@ mod tests {
             allowlists: vec![allowlist_source],
             geoip: None,
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),
@@ -2532,6 +2586,7 @@ mod tests {
             allowlists: vec![allowlist_source],
             geoip: None,
             web: None,
+            api: None,
             output: output_config(&["inbound", "outbound"]),
             schedule: None,
             dns: Default::default(),

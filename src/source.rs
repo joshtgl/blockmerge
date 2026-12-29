@@ -1,5 +1,6 @@
 //! List-source configuration, parsing, and retrieval.
 
+use std::fmt;
 use std::net::IpAddr;
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
@@ -60,6 +61,32 @@ pub enum ListType {
     Allowlist,
 }
 
+/// Reports entries that cannot be parsed, up to a limit for each source.
+struct Warnings {
+    remaining: usize,
+}
+
+impl Warnings {
+    fn logged() -> Self {
+        Self { remaining: 10 }
+    }
+
+    fn silent() -> Self {
+        Self { remaining: 0 }
+    }
+
+    fn warn(&mut self, message: fmt::Arguments<'_>) {
+        if self.remaining == 0 {
+            return;
+        }
+        eprintln!("  Warning parsing {message}");
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            eprintln!("  Not printing remaining parse errors for this list.");
+        }
+    }
+}
+
 pub(crate) enum IpAddrNet {
     Addr(IpAddr),
     Net(IpNet),
@@ -116,19 +143,44 @@ impl SourceConfig {
     where
         F: FnMut(IpNet),
     {
+        self.visit_body(body, visit, Warnings::logged())
+    }
+
+    /// The most specific entry of an inline or downloaded source that contains `address`.
+    /// Reports no invalid entries, because the refresh already did.
+    pub(crate) fn find_entry(&self, body: Option<&str>, address: IpAddr) -> Option<IpNet> {
+        let mut found: Option<IpNet> = None;
+        let visit = |entry: IpNet| {
+            if entry.contains(&address)
+                && found.is_none_or(|found| entry.prefix_len() > found.prefix_len())
+            {
+                found = Some(entry.trunc());
+            }
+        };
+        match (self.net_list.as_deref(), body) {
+            (Some(entries), _) => self.visit_inline(entries, visit, Warnings::silent()),
+            (None, Some(body)) => self.visit_body(body, visit, Warnings::silent()),
+            (None, None) => 0,
+        };
+        found
+    }
+
+    fn visit_body<F>(&self, body: &str, visit: F, warnings: Warnings) -> usize
+    where
+        F: FnMut(IpNet),
+    {
         if self.net_json.is_some() {
-            self.visit_json(body, visit)
+            self.visit_json(body, visit, warnings)
         } else {
-            self.visit_text(body, visit)
+            self.visit_text(body, visit, warnings)
         }
     }
 
-    fn visit_text<F>(&self, body: &str, mut visit: F) -> usize
+    fn visit_text<F>(&self, body: &str, mut visit: F, mut warnings: Warnings) -> usize
     where
         F: FnMut(IpNet),
     {
         let mut entry_count = 0;
-        let mut warning_count = 0;
         for (line_number, line) in body.lines().enumerate() {
             let mut line = line.trim();
             if !self.comment_char.is_empty() {
@@ -146,37 +198,25 @@ impl SourceConfig {
                     entry_count += 1;
                 }
                 Err(err) => {
-                    if warning_count < 10 {
-                        eprintln!(
-                            "  Warning parsing line {} '{}': {}",
-                            line_number + 1,
-                            line,
-                            err
-                        );
-                        warning_count += 1;
-                        if warning_count == 10 {
-                            eprintln!("  Not printing remaining parse errors for this list.");
-                        }
-                    }
+                    warnings.warn(format_args!("line {} '{line}': {err}", line_number + 1));
                 }
             }
         }
         entry_count
     }
 
-    fn visit_json<F>(&self, body: &str, mut visit: F) -> usize
+    fn visit_json<F>(&self, body: &str, mut visit: F, mut warnings: Warnings) -> usize
     where
         F: FnMut(IpNet),
     {
         let mut entry_count = 0;
-        let mut warning_count = 0;
         let Some(path) = self.net_json.as_deref() else {
             return 0;
         };
         let json: Value = match serde_json::from_str(body) {
             Ok(value) => value,
             Err(err) => {
-                eprintln!("  Warning parsing JSON body: {}", err);
+                warnings.warn(format_args!("JSON body: {err}"));
                 return 0;
             }
         };
@@ -190,34 +230,16 @@ impl SourceConfig {
                     visit(net);
                     entry_count += 1;
                 }
-                Err(err) => Self::warn_json(
-                    &mut warning_count,
-                    format!(
-                        "  Warning parsing JSON value '{}' at '{}': {}",
-                        entry, path, err
-                    ),
-                ),
+                Err(err) => {
+                    warnings.warn(format_args!("JSON value '{entry}' at '{path}': {err}"));
+                }
             },
-            other => Self::warn_json(
-                &mut warning_count,
-                format!(
-                    "  Warning parsing JSON value at '{}': expected string, found {}",
-                    path,
-                    Self::json_value_type(other)
-                ),
-            ),
+            other => warnings.warn(format_args!(
+                "JSON value at '{path}': expected string, found {}",
+                Self::json_value_type(other)
+            )),
         });
         entry_count
-    }
-
-    fn warn_json(warning_count: &mut usize, message: String) {
-        if *warning_count < 10 {
-            eprintln!("{message}");
-            *warning_count += 1;
-            if *warning_count == 10 {
-                eprintln!("  Not printing remaining parse errors for this list.");
-            }
-        }
     }
 
     pub(crate) fn parse_line(&self, line: &str) -> Result<IpNet, Box<dyn std::error::Error>> {
@@ -407,31 +429,30 @@ impl SourceConfig {
         }
     }
 
-    pub(crate) fn visit_inline_entries<F>(&self, entries: &[String], mut visit: F) -> usize
+    pub(crate) fn visit_inline_entries<F>(&self, entries: &[String], visit: F) -> usize
+    where
+        F: FnMut(IpNet),
+    {
+        self.visit_inline(entries, visit, Warnings::logged())
+    }
+
+    fn visit_inline<F>(&self, entries: &[String], mut visit: F, mut warnings: Warnings) -> usize
     where
         F: FnMut(IpNet),
     {
         let mut entry_count = 0;
-        let mut warning_count = 0;
         for (index, entry) in entries.iter().enumerate() {
             match self.parse_ip_or_net(entry) {
                 Ok(net) => {
                     visit(net);
                     entry_count += 1;
                 }
-                Err(err) if warning_count < 10 => {
-                    eprintln!(
-                        "  Warning parsing net_list entry {} '{}': {}",
-                        index + 1,
-                        entry,
-                        err
-                    );
-                    warning_count += 1;
-                    if warning_count == 10 {
-                        eprintln!("  Not printing remaining parse errors for this list.");
-                    }
+                Err(err) => {
+                    warnings.warn(format_args!(
+                        "net_list entry {} '{entry}': {err}",
+                        index + 1
+                    ));
                 }
-                Err(_) => {}
             }
         }
         entry_count

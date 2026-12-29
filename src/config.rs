@@ -1,7 +1,9 @@
 //! Configuration model and loading.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -15,6 +17,7 @@ use crate::source::SourceConfig;
 
 /// Top-level configuration containing all list sources.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub blocklists: Vec<SourceConfig>,
@@ -32,6 +35,74 @@ pub struct Config {
     pub schedule: Option<ScheduleConfig>,
     #[serde(default)]
     pub resilience: ResilienceConfig,
+    #[serde(default)]
+    pub api: Option<ApiConfig>,
+}
+
+/// Where the daemon listens. The API is read-only and has no login.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApiConfig {
+    /// Addresses that serve only the generated files.
+    pub lists: Vec<ApiAddress>,
+    /// Addresses that also answer lookups and report on sources and refreshes.
+    pub full: Vec<ApiAddress>,
+}
+
+/// An address to listen on: `IP:port` or `unix:/path`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+#[serde(try_from = "String")]
+pub enum ApiAddress {
+    Tcp(SocketAddr),
+    Unix(PathBuf),
+}
+
+impl TryFrom<String> for ApiAddress {
+    type Error = String;
+
+    fn try_from(address: String) -> Result<Self, Self::Error> {
+        if let Some(path) = address.strip_prefix("unix:") {
+            let path = PathBuf::from(path);
+            return if path.is_absolute() {
+                Ok(Self::Unix(path))
+            } else {
+                Err(format!("socket path in {address:?} must be absolute"))
+            };
+        }
+        address.parse().map(Self::Tcp).map_err(|_| {
+            format!("invalid address {address:?}: use IP:port, [IPv6]:port or unix:/path")
+        })
+    }
+}
+
+impl fmt::Display for ApiAddress {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(address) => address.fmt(formatter),
+            Self::Unix(path) => write!(formatter, "unix:{}", path.display()),
+        }
+    }
+}
+
+impl ApiConfig {
+    fn validate(&self) -> Result<(), String> {
+        if !cfg!(feature = "api") {
+            return Err("this build has no API; remove [api]".to_string());
+        }
+        if self.lists.is_empty() && self.full.is_empty() {
+            return Err("[api] must set lists or full to the addresses to listen on".to_string());
+        }
+        let mut seen = HashSet::new();
+        match self
+            .lists
+            .iter()
+            .chain(&self.full)
+            .find(|address| !seen.insert(*address))
+        {
+            Some(address) => Err(format!("[api] uses address {address} more than once")),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Static Web Server settings used by the web binary.
@@ -304,6 +375,9 @@ pub fn load_config(path: &str) -> Result<Config, Box<dyn std::error::Error>> {
         }
     }
     config.validate_lists()?;
+    if let Some(api) = &config.api {
+        api.validate()?;
+    }
 
     Ok(config)
 }
@@ -561,6 +635,44 @@ timestamp_header = false
         ] {
             let error = load(&text).unwrap_err();
             assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn validates_api_addresses() {
+        let load = |text: &str| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("blockmerge.toml");
+            let feed = "[output]\nlists = [\"a\"]\n[[blocklists]]\nname = \"feed\"\nnet_list = []\nlists = [\"a\"]\n";
+            fs::write(&path, format!("{feed}{text}")).unwrap();
+            load_config(path.to_str().unwrap()).map_err(|error| error.to_string())
+        };
+        assert_eq!(load("").unwrap().api, None);
+        let valid = "[api]\nlists = [\"0.0.0.0:80\", \"[::]:80\"]\nfull = [\"unix:/run/a.sock\"]";
+        if !cfg!(feature = "api") {
+            let error = load(valid).unwrap_err();
+            assert!(error.contains("this build has no API"), "{error}");
+            return;
+        }
+        let api = load(valid).unwrap().api.unwrap();
+        let shown: Vec<_> = api.lists.iter().map(ToString::to_string).collect();
+        assert_eq!(shown, ["0.0.0.0:80", "[::]:80"]);
+        assert_eq!(api.full, [ApiAddress::Unix("/run/a.sock".into())]);
+
+        for (text, message) in [
+            ("[api]", "must set lists or full"),
+            ("[api]\nlists = [\"localhost:80\"]", "invalid address"),
+            ("[api]\nlists = [\"127.0.0.1\"]", "invalid address"),
+            ("[api]\nfull = [\"unix:a.sock\"]", "must be absolute"),
+            (
+                "[api]\nlists = [\"127.0.0.1:80\"]\nfull = [\"127.0.0.1:80\"]",
+                "more than once",
+            ),
+            ("[api]\nlisten = []", "unknown field `listen`"),
+            ("[ap]\nlists = []", "unknown field `ap`"),
+        ] {
+            let error = load(text).unwrap_err();
+            assert!(error.contains(message), "{text}: {error}");
         }
     }
 

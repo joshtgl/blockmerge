@@ -8,7 +8,13 @@ authors = [
   "Josh <git@bnhtech.com",
 ]
 
+[features]
+default = ["api"]
+# Serve the lists, lookups and status from the daemon.
+api = ["dep:axum", "dep:hyper", "dep:hyper-util", "dep:socket2", "dep:tower-http"]
+
 [dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["json", "query"], optional = true }
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 csv = "1.4.0"
@@ -16,17 +22,21 @@ etcetera = "0.11"
 globset = "0.4.22"
 hex = "0.4.3"
 http = "1.6.0"
-ipnet = "2.12.3"
+hyper = { version = "1.13.1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1.22", features = ["service", "tokio"], optional = true }
+ipnet = { version = "2.12.3", features = ["serde"] }
 regex-lite = "0.1.9"
 reqwest = { version = "0.13.5", features = ["json"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+socket2 = { version = "0.6", optional = true }
 static-web-server = { version = "2.44.4", default-features = false, features = ["directory-listing"] }
 sha2 = "0.11.3"
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-cron-scheduler = "0.15.1"
 toml = "1.2.3"
+tower-http = { version = "0.6.11", default-features = false, features = ["fs"], optional = true }
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]

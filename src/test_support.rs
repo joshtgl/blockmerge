@@ -26,6 +26,7 @@ pub(crate) fn source_config(
         geoip: None,
         dns: Default::default(),
         web: None,
+        api: None,
         output: output_config(&["inbound", "outbound"]),
         schedule: None,
         resilience: Default::default(),

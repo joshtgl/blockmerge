@@ -37,6 +37,11 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+      - name: Run clippy and tests without the API
+        run: |
+          cargo clippy --all-targets --locked --no-default-features -- -D warnings
+          cargo test --locked --no-default-features
+
       - name: Build release binaries
         run: cargo build --release --locked --bins
 

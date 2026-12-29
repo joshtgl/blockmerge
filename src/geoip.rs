@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use ipnet::IpNet;
@@ -267,6 +268,45 @@ impl GeoIpConfig {
     pub fn parse_database(&self, body: &[u8]) -> Result<GeoIpEntries, Box<dyn std::error::Error>> {
         let countries = self.country_lists();
         let mut matched = HashSet::new();
+        let mut entries = GeoIpEntries::default();
+        self.visit_networks(body, |country, network| {
+            let Some(lists) = countries.get(country) else {
+                entries.excluded_records += 1;
+                return Ok(());
+            };
+            let network = network.parse::<IpNet>()?;
+            matched.insert(country.to_string());
+            entries.selected_records += 1;
+            if let Some(networks) = entries.networks.get_mut(lists) {
+                networks.add(network);
+            } else {
+                let mut networks = IpRangeAccumulator::new();
+                networks.add(network);
+                entries.networks.insert(lists.clone(), networks);
+            }
+            Ok(())
+        })?;
+
+        let missing: Vec<_> = countries
+            .keys()
+            .filter(|country| !matched.contains(*country))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "GeoIP database has no networks for configured countries: {}",
+                missing.join(", ")
+            )
+            .into());
+        }
+        Ok(entries)
+    }
+
+    /// Pass the country and network columns of every record to `visit`.
+    fn visit_networks<F>(&self, body: &[u8], mut visit: F) -> Result<(), Box<dyn std::error::Error>>
+    where
+        F: FnMut(&str, &str) -> Result<(), Box<dyn std::error::Error>>,
+    {
         let spec = self.download_spec()?;
         let csv_body = match spec.format {
             CustomGeoIpFormat::Csv => body.to_vec(),
@@ -291,48 +331,52 @@ impl GeoIpConfig {
                 )
             })?;
 
-        let mut entries = GeoIpEntries::default();
         for record in reader.records() {
             let record = record?;
             let country = record
                 .get(country_index)
                 .ok_or("GeoIP CSV row is missing country code")?;
-            let Some(lists) = countries.get(country) else {
-                entries.excluded_records += 1;
-                continue;
-            };
             let network = record
                 .get(network_index)
-                .ok_or("GeoIP CSV row is missing network")?
-                .parse::<IpNet>()?;
-            matched.insert(country.to_string());
-            entries.selected_records += 1;
-            if let Some(networks) = entries.networks.get_mut(lists) {
-                networks.add(network);
-            } else {
-                let mut networks = IpRangeAccumulator::new();
-                networks.add(network);
-                entries.networks.insert(lists.clone(), networks);
-            }
+                .ok_or("GeoIP CSV row is missing network")?;
+            visit(country, network)?;
         }
+        Ok(())
+    }
 
-        let missing: Vec<_> = countries
-            .keys()
-            .filter(|country| !matched.contains(*country))
-            .cloned()
-            .collect();
-        if !missing.is_empty() {
-            return Err(format!(
-                "GeoIP database has no networks for configured countries: {}",
-                missing.join(", ")
-            )
-            .into());
-        }
-        Ok(entries)
+    /// The most specific network of a configured country that contains `address`.
+    pub(crate) fn find_country(
+        &self,
+        body: &[u8],
+        address: IpAddr,
+    ) -> Result<Option<(String, IpNet)>, Box<dyn std::error::Error>> {
+        let countries = self.country_lists();
+        let mut found: Option<(String, IpNet)> = None;
+        self.visit_networks(body, |country, network| {
+            if countries.contains_key(country) {
+                let network = network.parse::<IpNet>()?;
+                if network.contains(&address)
+                    && found
+                        .as_ref()
+                        .is_none_or(|(_, found)| network.prefix_len() > found.prefix_len())
+                {
+                    found = Some((country.to_string(), network.trunc()));
+                }
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
+    /// The lists that any country is on; `None` is every list.
+    #[cfg(feature = "api")]
+    pub(crate) fn all_lists(&self) -> Option<Vec<ListName>> {
+        let rules = self.country_rules.iter().map(|rule| rule.lists.clone());
+        rules.fold(Some(Vec::new()), union)
     }
 
     /// The lists of each configured country. One that several rules name is on all their lists.
-    fn country_lists(&self) -> HashMap<String, Option<Vec<ListName>>> {
+    pub(crate) fn country_lists(&self) -> HashMap<String, Option<Vec<ListName>>> {
         let mut countries: HashMap<String, Option<Vec<ListName>>> = HashMap::new();
         for rule in &self.country_rules {
             for country in &rule.country_codes {
