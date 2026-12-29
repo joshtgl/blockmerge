@@ -30,6 +30,7 @@
 
       checks = forAllSystems (pkgs: {
         package = self.packages.${pkgs.stdenv.hostPlatform.system}.blockmerge;
+        module = pkgs.testers.runNixOSTest (import ./nix/test.nix { module = self.nixosModules.default; });
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);

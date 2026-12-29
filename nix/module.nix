@@ -25,6 +25,9 @@ in
       default = { };
       description = ''
         Contents of `blockmerge.toml`. A `[schedule]` section is required for daemon mode.
+        To serve the lists, set `api`, for example
+        `api.full = [ "unix:/run/blockmerge/api.sock" ]`; members of the `blockmerge` group can use
+        a socket in that directory. Open the firewall yourself for TCP addresses.
         Keep API keys out of this attrset; reference them with `api_key_env` and
         provide them through {option}`services.blockmerge.environmentFile`.
       '';
@@ -83,6 +86,9 @@ in
         Group = "blockmerge";
         StateDirectory = "blockmerge";
         CacheDirectory = "blockmerge";
+        # For a socket in `[api]`; the group may use it.
+        RuntimeDirectory = "blockmerge";
+        RuntimeDirectoryMode = "0750";
         ReadWritePaths = [ cfg.outputDir ];
         Restart = "always";
         RestartSec = "10s";

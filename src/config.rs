@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Deserialize;
-use static_web_server::settings::file as sws_file;
 
 use crate::dns::DnsConfig;
 use crate::geoip::GeoIpConfig;
@@ -27,8 +26,6 @@ pub struct Config {
     pub geoip: Option<GeoIpConfig>,
     #[serde(default)]
     pub dns: DnsConfig,
-    #[serde(default)]
-    pub web: Option<WebConfig>,
     #[serde(default)]
     pub output: OutputConfig,
     #[serde(default)]
@@ -104,9 +101,6 @@ impl ApiConfig {
         }
     }
 }
-
-/// Static Web Server settings used by the web binary.
-pub type WebConfig = sws_file::Settings;
 
 /// Settings controlling generated blocklist files.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

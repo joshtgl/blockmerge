@@ -3,15 +3,15 @@ variable "PLATFORM" {
 }
 
 group "default" {
-  targets = ["cli-debian", "web-debian", "cli-alpine", "web-alpine"]
+  targets = ["cli-debian", "cli-alpine"]
 }
 
 group "debian" {
-  targets = ["cli-debian", "web-debian"]
+  targets = ["cli-debian"]
 }
 
 group "alpine" {
-  targets = ["cli-alpine", "web-alpine"]
+  targets = ["cli-alpine"]
 }
 
 target "common" {
@@ -26,23 +26,9 @@ target "cli-debian" {
   tags       = ["blockmerge:debian"]
 }
 
-target "web-debian" {
-  inherits   = ["common"]
-  dockerfile = "Dockerfile.debian"
-  target     = "web"
-  tags       = ["blockmerge-web:debian"]
-}
-
 target "cli-alpine" {
   inherits   = ["common"]
   dockerfile = "Dockerfile.alpine"
   target     = "cli"
   tags       = ["blockmerge:alpine"]
-}
-
-target "web-alpine" {
-  inherits   = ["common"]
-  dockerfile = "Dockerfile.alpine"
-  target     = "web"
-  tags       = ["blockmerge-web:alpine"]
 }

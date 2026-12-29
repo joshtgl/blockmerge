@@ -7,7 +7,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
-RUN cargo build --locked --release --bin blockmerge --bin blockmerge-web
+RUN cargo build --locked --release --bin blockmerge
 
 FROM debian:13.8-slim AS runtime-base
 
@@ -20,7 +20,7 @@ RUN apt-get update \
     && groupadd --system --gid "${BLOCKMERGE_GID}" blockmerge \
     && useradd --system --uid "${BLOCKMERGE_UID}" --gid blockmerge \
         --home-dir /app --no-create-home blockmerge \
-    && mkdir -p /app/config /app/data/cache /app/output /app/public \
+    && mkdir -p /app/config /app/data/cache /app/output \
     && chown -R blockmerge:blockmerge /app
 
 WORKDIR /app
@@ -34,22 +34,10 @@ ENV BLOCKMERGE_CONFIG_FILE=/app/config/blockmerge.toml \
     BLOCKMERGE_CACHE_DIR=/app/data/cache \
     BLOCKMERGE_OUTPUT_DIR=/app/output
 
-USER blockmerge
-
-ENTRYPOINT ["blockmerge"]
-CMD ["--daemon"]
-
-FROM runtime-base AS web
-
-COPY --from=builder /build/target/release/blockmerge-web /usr/local/bin/blockmerge-web
-
-ENV BLOCKMERGE_CONFIG_FILE=/app/config/blockmerge.toml \
-    BLOCKMERGE_STATE_FILE=/app/data/state.json \
-    BLOCKMERGE_CACHE_DIR=/app/data/cache \
-    SERVER_PORT=8080
-
+# For [api] in the configuration.
 EXPOSE 8080
 
 USER blockmerge
 
-ENTRYPOINT ["blockmerge-web"]
+ENTRYPOINT ["blockmerge"]
+CMD ["--daemon"]

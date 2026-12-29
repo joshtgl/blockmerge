@@ -32,11 +32,6 @@ pub fn validate_runtime_config(config: &Config) -> Result<(), Box<dyn std::error
     config.schedule_config()?.validate()
 }
 
-/// Validate refresh scheduling for the web runtime.
-pub fn validate_web_runtime_config(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
-    validate_runtime_config(config)
-}
-
 /// Register a task to run according to `schedule`.
 ///
 /// The task is responsible for reporting its own execution errors so that a
@@ -141,7 +136,7 @@ cron = "0 0/15 * * * *"
         )
         .unwrap();
 
-        assert!(validate_web_runtime_config(&config).is_err());
+        assert!(validate_runtime_config(&config).is_err());
     }
 
     #[tokio::test]
@@ -172,23 +167,18 @@ cron = "0 0/15 * * * *"
     }
 
     #[test]
-    fn test_validate_web_runtime_config_accepts_interval_schedule() {
+    fn test_validate_runtime_config_accepts_interval_schedule() {
         let config: Config = toml::from_str(&runtime_config_toml(r#"interval = "15m""#)).unwrap();
 
-        validate_web_runtime_config(&config).unwrap();
-
-        assert_eq!(
-            config.web.unwrap().general.unwrap().host.as_deref(),
-            Some("0.0.0.0")
-        );
+        validate_runtime_config(&config).unwrap();
     }
 
     #[test]
-    fn test_validate_web_runtime_config_accepts_cron_schedule() {
+    fn test_validate_runtime_config_accepts_cron_schedule() {
         let config: Config =
             toml::from_str(&runtime_config_toml(r#"cron = "0 0/15 * * * *""#)).unwrap();
 
-        validate_web_runtime_config(&config).unwrap();
+        validate_runtime_config(&config).unwrap();
 
         assert_eq!(
             config.schedule.unwrap().cron.as_deref(),
@@ -197,7 +187,7 @@ cron = "0 0/15 * * * *"
     }
 
     #[test]
-    fn test_validate_web_runtime_config_rejects_both_interval_and_cron() {
+    fn test_validate_runtime_config_rejects_both_interval_and_cron() {
         let config: Config = toml::from_str(&runtime_config_toml(
             r#"
 interval = "15m"
@@ -206,16 +196,16 @@ cron = "0 0/15 * * * *"
         ))
         .unwrap();
 
-        let err = validate_web_runtime_config(&config).unwrap_err();
+        let err = validate_runtime_config(&config).unwrap_err();
 
         assert!(err.to_string().contains("exactly one of interval or cron"));
     }
 
     #[test]
-    fn test_validate_web_runtime_config_rejects_missing_schedule_target() {
+    fn test_validate_runtime_config_rejects_missing_schedule_target() {
         let config: Config = toml::from_str(&runtime_config_toml("")).unwrap();
 
-        let err = validate_web_runtime_config(&config).unwrap_err();
+        let err = validate_runtime_config(&config).unwrap_err();
 
         assert!(err.to_string().contains("must set one of interval or cron"));
     }

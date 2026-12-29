@@ -25,7 +25,6 @@ pub(crate) fn source_config(
         allowlists,
         geoip: None,
         dns: Default::default(),
-        web: None,
         api: None,
         output: output_config(&["inbound", "outbound"]),
         schedule: None,
@@ -76,12 +75,6 @@ pub(crate) fn net(value: &str) -> IpNet {
 pub(crate) fn runtime_config_toml(schedule_body: &str) -> String {
     format!(
         r#"
-[web.general]
-host = "0.0.0.0"
-port = 8080
-root = "web-assets"
-directory-listing = true
-
 [schedule]
 {schedule_body}
 "#

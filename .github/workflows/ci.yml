@@ -53,9 +53,7 @@ jobs:
       matrix:
         target:
           - cli-debian
-          - web-debian
           - cli-alpine
-          - web-alpine
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,7 +68,7 @@ jobs:
         with:
           context: .
           file: ${{ contains(matrix.target, 'debian') && 'Dockerfile.debian' || 'Dockerfile.alpine' }}
-          target: ${{ startsWith(matrix.target, 'cli-') && 'cli' || 'web' }}
+          target: cli
           platforms: linux/amd64
           push: false
           cache-from: type=gha,scope=${{ matrix.target }}
