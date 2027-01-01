@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/joshtgl/blockmerge/compare/v0.2.0...v0.2.1) - 2027-01-01
+
+### Fixed
+
+- *(deps)* update rust dependencies ([#45](https://github.com/joshtgl/blockmerge/pull/45))
+- *(deps)* update rust crate tokio to 1.55.1 ([#43](https://github.com/joshtgl/blockmerge/pull/43))
+
 ## [0.2.0](https://github.com/joshtgl/blockmerge/compare/v0.1.3...v0.2.0) - 2026-12-29
 
 ### Added
